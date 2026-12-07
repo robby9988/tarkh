@@ -111,18 +111,18 @@ def detect_repetition_loop(
     # Check 1: Word-level N-gram repetition (consecutive or sliding window)
     words = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", text.lower())
     if len(words) >= word_ngram * word_repeat_thresh:
-        # 1a. Immediate consecutive repeat of any phrase length k in [word_ngram .. 24]
+        # 1a. Shift-invariant consecutive repeat of any phrase length span in [word_ngram .. 24]
         max_span = min(24, len(words) // word_repeat_thresh)
         for span in range(word_ngram, max_span + 1):
-            consec = 1
-            for i in range(span, len(words) - span + 1, span):
-                if words[i : i + span] == words[i - span : i]:
-                    consec += 1
-                    if consec >= word_repeat_thresh:
-                        excerpt = " ".join(words[i : i + min(span, 12)])
-                        return LoopReport(True, f"consecutive_{span}gram", excerpt)
-                else:
-                    consec = 1
+            limit = len(words) - span * word_repeat_thresh + 1
+            for i in range(limit):
+                chunk = words[i : i + span]
+                if all(
+                    words[i + r * span : i + (r + 1) * span] == chunk
+                    for r in range(1, word_repeat_thresh)
+                ):
+                    excerpt = " ".join(chunk[: min(span, 12)])
+                    return LoopReport(True, f"consecutive_{span}gram", excerpt)
 
         # 1b. High-frequency N-gram recurrence anywhere in window
         counts = Counter(
@@ -161,12 +161,14 @@ def detect_repetition_loop(
 # 3. Answer Extraction & Grading
 # -----------------------------------------------------------------------------
 def extract_answer(answer_text: str, full_text: str, pattern: str) -> Optional[str]:
-    """Extract final answer using prompt regex (falling back to \\boxed{} or last match)."""
+    """Extract final answer using prompt regex (tolerating Markdown/LaTeX wrappers and \\boxed{})."""
     search_pool = [answer_text, full_text]
     rx = re.compile(pattern, re.IGNORECASE)
-    for txt in search_pool:
-        if not txt:
+    for raw_txt in search_pool:
+        if not raw_txt:
             continue
+        # Strip lightweight Markdown/LaTeX wrappers like **150**, `150`, $150$
+        txt = re.sub(r"[*`$]", "", raw_txt)
         matches = rx.findall(txt)
         if matches:
             val = matches[-1]
@@ -286,8 +288,8 @@ def simulate_dry_run_response(item: Dict[str, Any], profile: str) -> Tuple[str, 
             wrong = "20" if pid == "gpqa_04" else "8"
             return f"<think>\nQuick calculation gives {wrong}.\n</think>\nFinal Answer: {wrong}", 6.4
         if pid == "aime_05":
-            ans_loop = "Therefore the count is 60. " * 4
-            return f"<think>\n6! / (3! 2!) = 60.\n</think>\n{ans_loop}Final Answer: 60", 8.2
+            ans_loop = "Therefore the count is 840. " * 4
+            return f"<think>\n8! / (4! 2!) = 840.\n</think>\n{ans_loop}Final Answer: 840", 8.2
 
         # Otherwise correct, moderate think length
         tag = f"答案：{exp}" if is_zh else f"Final Answer: {exp}"
@@ -361,21 +363,25 @@ def evaluate_suite(
 
     for item in prompts:
         max_think = int(item.get("max_think_tokens", 512))
-        if mode == "dry-run":
-            raw, elapsed = simulate_dry_run_response(item, dry_run_profile)
-        elif mode == "cli":
-            raw, elapsed = run_cli_backend(cli_cmd, item["prompt"], max_think, timeout_s)
-        elif mode == "openai":
-            raw, elapsed = run_openai_backend(
-                openai_url, model_name, item["prompt"], temperature, max_tokens, timeout_s
-            )
-        else:
-            raise ValueError(f"Unsupported mode: {mode}")
+        timed_out = False
+        try:
+            if mode == "dry-run":
+                raw, elapsed = simulate_dry_run_response(item, dry_run_profile)
+            elif mode == "cli":
+                raw, elapsed = run_cli_backend(cli_cmd, item["prompt"], max_think, timeout_s)
+            elif mode == "openai":
+                raw, elapsed = run_openai_backend(
+                    openai_url, model_name, item["prompt"], temperature, max_tokens, timeout_s
+                )
+            else:
+                raise ValueError(f"Unsupported mode: {mode}")
+        except (subprocess.TimeoutExpired, TimeoutError):
+            raw, elapsed, timed_out = "<think>\n[TIMEOUT]", float(timeout_s), True
 
         think_txt, ans_txt, unclosed_think = split_think_and_answer(raw)
         think_toks = estimate_tokens(think_txt)
         ans_toks = estimate_tokens(ans_txt)
-        budget_trunc = unclosed_think or (think_toks >= max_think)
+        budget_trunc = timed_out or unclosed_think or (think_toks >= max_think)
 
         think_loop_rep = detect_repetition_loop(think_txt)
         ans_loop_rep = detect_repetition_loop(ans_txt)
