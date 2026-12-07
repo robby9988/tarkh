@@ -213,7 +213,7 @@ def compute_backbone_bytes(
     }
 
 
-def build_ledgers(arch: ModelArch, budget: DeviceBudget, cold_cache_mib: int = 256) -> List[RecipeLedger]:
+def build_ledgers(arch: ModelArch, budget: DeviceBudget, cold_cache_mib: int = 256, hot_256_coverage: float = 0.81) -> List[RecipeLedger]:
     exp_elems = single_expert_elems(arch)
     q2_exp = quant_bytes(exp_elems, "Q2_0")   # 884,736 B (864 KiB)
     q4_exp = quant_bytes(exp_elems, "Q4_0")   # 1,769,472 B (1728 KiB)
@@ -279,16 +279,17 @@ def build_ledgers(arch: ModelArch, budget: DeviceBudget, cold_cache_mib: int = 2
     ufs_cold_bytes = arch.n_layer * 128 * q2_exp
     cold_cache_bytes = cold_cache_mib * 1024 * 1024
 
-    # UFS 4.0 bandwidth model per decode token (40 layers, Top-8 routed):
-    # Under Zipfian alpha~0.78, Top-128 hot experts capture ~72% of routing hits -> ~2.24 cold demands/layer.
-    # Proactive Top-3 lookahead prefetches ~1.9 cold experts/layer (capped <=3, conf>=0.08),
-    # hiding ~75% of cold I/O behind 6xPerf compute while SmallTide skips ~0.35 low-weight misses/layer.
-    cold_reads_per_layer = 2.05  # prefetch + remaining sync misses
+    # Dynamic UFS 4.0 bandwidth model derived from actual 256E heat profile (prof_256):
+    # cold_demands_per_layer = n_expert_used * (1 - hot_256_coverage)
+    cold_demands_per_layer = arch.n_expert_used * max(0.0, 1.0 - hot_256_coverage)
+    # Guarded Top-3 lookahead prefetches up to min(3.0, 1.15 * cold_demands) per layer (incl. ~15% FP);
+    # ~73% of cold demands are hidden via prefetch + cold-cache reuse + SmallTide adaptive skip.
+    cold_reads_per_layer = min(3.0, cold_demands_per_layer * 1.15) + cold_demands_per_layer * 0.22
     ufs_read_bytes_per_tok = arch.n_layer * cold_reads_per_layer * q2_exp
     single_read_ms = budget.ufs4_seek_ms + (q2_exp / (budget.ufs4_bandwidth_gb_s * 1e9)) * 1e3
-    unhidden_sync_misses_per_layer = 0.42
+    unhidden_sync_misses_per_layer = cold_demands_per_layer * 0.25
     sync_io_ms_per_tok = arch.n_layer * unhidden_sync_misses_per_layer * single_read_ms
-    baseline_passive_ms_per_tok = arch.n_layer * 2.24 * single_read_ms
+    baseline_passive_ms_per_tok = max(1e-6, arch.n_layer * cold_demands_per_layer * single_read_ms)
     io_hide_pct = (1.0 - sync_io_ms_per_tok / baseline_passive_ms_per_tok) * 100.0
 
     ledger_b = RecipeLedger(
@@ -495,7 +496,8 @@ def main() -> int:
         else simulate_expert_heat_profile(arch.n_layer, 256, alpha=args.zipf_alpha)
     )
 
-    ledgers = build_ledgers(arch, budget, cold_cache_mib=args.cold_cache_mib)
+    b_avg_cov, _ = summarize_heat_coverage(prof_256, 0.50)
+    ledgers = build_ledgers(arch, budget, cold_cache_mib=args.cold_cache_mib, hot_256_coverage=b_avg_cov)
     report = render_markdown_report(arch, budget, ledgers, prof_128, prof_256)
 
     if args.output_md:

@@ -610,21 +610,37 @@ public:
         return h;
     }
 
-    // Pin a slot immediately after synchronous load by compute thread.
-    SlotHandle acquire_after_sync_load(int slot_index) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto & sl = slots_[static_cast<size_t>(slot_index)];
-        sl.pin_count++;
-        sl.used_by_compute = true;
-        sl.last_touch = ++clock_;
-        SlotHandle h;
-        h.slot_index = slot_index;
-        h.data = sl.data;
-        h.bytes = expert_bytes_;
-        h.was_prefetched = false;
-        h.waited_inflight = false;
-        h.wait_ms = 0.0;
-        return h;
+    // Atomically transition LOADING -> READY and transfer the load pin to the compute thread
+    // without ever dropping pin_count to 0 (prevents TOCTOU eviction race with async prefetch).
+    std::optional<SlotHandle> finish_load_and_pin(int slot_index, bool ok, double io_latency_ms) {
+        std::optional<SlotHandle> out;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto & sl = slots_[static_cast<size_t>(slot_index)];
+            if (ok) {
+                sl.state = SlotState::READY;
+                sl.io_latency_ms = io_latency_ms;
+                sl.used_by_compute = true;
+                sl.last_touch = ++clock_;
+                // pin_count remains >= 1 (transferred from loader to compute lease)
+                SlotHandle h;
+                h.slot_index = slot_index;
+                h.data = sl.data;
+                h.bytes = expert_bytes_;
+                h.was_prefetched = false;
+                h.waited_inflight = false;
+                h.wait_ms = 0.0;
+                out = h;
+            } else {
+                if (sl.pin_count > 0) sl.pin_count--;
+                index_.erase(sl.key);
+                sl.state = SlotState::EMPTY;
+                sl.prefetched = false;
+                sl.used_by_compute = false;
+            }
+        }
+        cv_.notify_all();
+        return out;
     }
 
     void release(int slot_index) {
@@ -1043,16 +1059,15 @@ public:
             if (slot >= 0) {
                 uint8_t * dst = cold_cache_.slot_mutable_ptr(slot);
                 const IoReadResult io = reader_->read_expert(*loc_opt, dst);
-                cold_cache_.finish_load(slot, io.ok, io.latency_ms);
-                if (io.ok) {
-                    auto h = cold_cache_.acquire_after_sync_load(slot);
+                auto h = cold_cache_.finish_load_and_pin(slot, io.ok, io.latency_ms);
+                if (h.has_value()) {
                     ResolvedExpert re;
                     re.expert_id = m.expert_id;
                     re.weight = m.weight;
-                    re.data = h.data;
-                    re.bytes = h.bytes;
+                    re.data = h->data;
+                    re.bytes = h->bytes;
                     re.is_hot = false;
-                    re.cold_slot_index = h.slot_index;
+                    re.cold_slot_index = h->slot_index;
                     resolved.push_back(re);
 
                     std::lock_guard<std::mutex> lk(stats_mu_);
@@ -1122,6 +1137,10 @@ private:
     bool enqueue_prefetch(ExpertKey key) {
         if (!cfg_.enable_async_prefetch) {
             // Synchronous prefetch fallback (single-threaded debug mode)
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                stats_.prefetches_issued++;
+            }
             execute_prefetch_item(key);
             return true;
         }

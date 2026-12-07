@@ -483,6 +483,54 @@ void test_40l_256e_simulation_benchmark() {
     std::cout << "[PASS] Test 6: 40L 256E UFS 4.0 simulation verified I/O hiding & bandwidth discipline\n";
 }
 
+// ----------------------------------------------------------------------------
+// Test 7: Real F32 LookaheadRouterPredictor GEMV (no custom mock)
+// ----------------------------------------------------------------------------
+void test_real_f32_lookahead_router_gemv() {
+    ProactiveEngineConfig cfg;
+    cfg.n_layer = 2;
+    cfg.n_expert = 8;
+    cfg.n_expert_used = 4;
+    cfg.n_embd = 16;
+    cfg.n_ff_exp = 64;
+    cfg.prefetch_topk = 2;
+    cfg.prefetch_conf_thresh = 0.15f;
+    cfg.enable_async_prefetch = false; // also verifies sync prefetches_issued accounting
+    cfg.max_cold_cache_bytes = 2 * 1024 * 1024;
+
+    auto reader = std::make_shared<SimulatedUfs4Reader>();
+    ProactiveExpertEngine engine(cfg, reader);
+
+    // Build F32 router weights [8, 16] for layer 1 where experts 5 and 6 strongly align with hidden_l
+    std::vector<float> w_router(static_cast<size_t>(cfg.n_expert * cfg.n_embd), 0.0f);
+    std::vector<float> hidden_l(static_cast<size_t>(cfg.n_embd), 1.0f);
+    for (int d = 0; d < cfg.n_embd; ++d) {
+        w_router[5 * cfg.n_embd + d] = 0.50f;  // dot = 8.0 -> highest prob
+        w_router[6 * cfg.n_embd + d] = 0.45f;  // dot = 7.2 -> second highest prob
+        w_router[2 * cfg.n_embd + d] = 0.10f;  // dot = 1.6 -> low prob
+    }
+    engine.predictor().set_layer_router_weights(1, w_router.data());
+
+    const size_t sb = expert_slice_bytes(cfg.n_embd, cfg.n_ff_exp, cfg.cold_quant);
+    for (int e = 0; e < cfg.n_expert; ++e) {
+        ExpertDiskLocation loc{1, static_cast<uint64_t>(e) * sb * 3, 0, 0, sb, true};
+        engine.register_cold_expert(1, e, loc);
+    }
+
+    const size_t enq = engine.on_layer_attention_start(0, hidden_l.data());
+    check(enq == 2, "F32 router GEMV must enqueue top-2 cold experts (5 and 6)");
+    auto batch = engine.resolve_layer_experts(1, {5, 6}, {0.6f, 0.4f});
+    check(batch.size() == 2, "Both F32-predicted experts must resolve");
+    batch.release_all();
+
+    const auto stats = engine.snapshot_stats();
+    check(stats.prefetches_issued == 2 && stats.prefetches_completed == 2,
+          "Sync prefetch mode must keep prefetches_issued == prefetches_completed");
+    check(stats.cold_prefetch_hits == 2, "Both F32-predicted experts must be prefetch hits");
+
+    std::cout << "[PASS] Test 7: Real F32 LookaheadRouterPredictor GEMV & sync stats parity\n";
+}
+
 } // namespace
 
 int main() {
@@ -492,6 +540,7 @@ int main() {
     test_hard_memory_cap_and_thread_safety();
     test_smalltide_adaptive_skip();
     test_40l_256e_simulation_benchmark();
+    test_real_f32_lookahead_router_gemv();
     std::cout << "\nALL PROACTIVE EXPERT ENGINE TESTS PASSED.\n";
     return 0;
 }
