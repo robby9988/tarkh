@@ -80,9 +80,9 @@ FP8_OVERRIDES_JSON=/path/to/dflash2_fp8.encodings \
 ## 4. 端到端延迟预算表（CPU `10.8 ms` vs HTP v79 盈亏平衡点）
 
 ### 4.1 计算量与带宽基线（DF2P v1，5 层稠密，`B = 8`）
-- **5 层权重参数量**：每层约 `51.3M`（Q/K/V/O `11.5M` + MLP `37.7M` + 2×conv `2.1M`）；5 层合计约 `256M` 参数，外加 `selector.hidden_projection` `0.5M`：
-  - `W4` 权重量约 **`128 MB`**（`qwen4-dflash2-q4.pack` 去除 71 MiB 码本与 10 MiB `fc` 后约 132 MiB）；
-  - `FP8 / W8` 权重量约 **`256 MB`**。
+- **5 层精确参数量**：每层 **`49.28M`**（Q/K/V/O `9.44M` + SwiGLU MLP `37.75M` + 2×conv `akp/mkp` `2.10M`）；5 层合计 **`246.4M`**，加 `selector.hidden_projection`（`0.52M`）共 **`246.9M`** 参数（含 1D Norm 与 `base_kernel` 实计 `247.05M`）：
+  - `W4` 权重量约 **`132.5 MiB`**（按 `Q4_0` `0.5625 B/param` 计，与 `qwen4-dflash2-q4.pack` 去除 71 MiB 码本与 10 MiB `fc` 后约 132 MiB 完全吻合）；
+  - `FP8 / W8` 权重量约 **`235.5 MiB`**（`246.9 MB`）。
 - **SM8750 内存带宽天花板**：LPDDR5X-4800 理论 `76.8 GB/s`，HTP 单端持续有效带宽实测通常在 **`42–55 GB/s`**（受 8 MB VTCM 激活驻留率与总线竞争影响）；由于 `B = 8` 算术强度较低（约 16 FLOP/weight，仍偏访存受限，但在 HMX 上远优于 `B = 1`），5 层主体延迟主要由**权重读取带宽 + 8 MB VTCM 切块效率**决定。
 
 ### 4.2 单轮草稿（`B = 8` → 最多 7 个草稿 token）延迟拆解对比
@@ -91,18 +91,18 @@ FP8_OVERRIDES_JSON=/path/to/dflash2_fp8.encodings \
 |---|---:|---:|---:|---:|---|
 | 1. 隐态/嵌入/RoPE/掩码打包 | `0.25 ms` | `0.15 ms` | `0.15 ms` | `0.15 ms` | 零拷贝原地写入 67 KB（含 `anchor + 7×MASK` 与静态 `attn_mask`） |
 | 2. FastRPC + DMA-BUF 往返同步 | `0.00 ms` | `0.45 ms` | `0.45 ms` | `0.45 ms` | 持久 `QnnMem_register` + `rpc_polling_time=9999us`；若无零拷贝会飙升至 `1.8–2.5 ms` |
-| 3. 5 层稠密主体 + Selector 投影 | `8.95 ms` | **`2.70 ms`** | **`3.20 ms`** | **`4.80 ms`** | `W4` ~130 MB @ ~48 GB/s ≈ `2.7 ms`；`FP8/W8` ~256 MB @ ~53 GB/s ≈ `4.8 ms`（v79 HMX 原生 FP8 无反量化额外开销） |
+| 3. 5 层稠密主体 + Selector 投影 | `8.95 ms` | **`2.70 ms`** | **`3.20 ms`** | **`4.70 ms`** | `W4` ~139 MB @ ~50 GB/s ≈ `2.7 ms`；`FP8/W8` ~247 MB @ ~52 GB/s ≈ `4.7 ms`（v79 HMX 原生 FP8 无反量化额外开销） |
 | 4. CPU 共享 Hot-32K LM Head + 码本游走 | `1.60 ms` | `1.50 ms` | `1.50 ms` | `1.50 ms` | `core_plus_selector` 省去 CPU 侧 `p_sel_proj_`；`core_only` 约增加 `0.12 ms` |
-| **端到端单轮草稿总耗时** | **`10.80 ms`** | **`4.80 ms`** | **`5.30 ms`** | **`6.90 ms`** | **验收红线：`< 7.0 ms`** |
-| **相对 CPU 基线净加速** | `1.00×` | **`2.25×`（省 6.0 ms）** | **`2.04×`（省 5.5 ms）** | **`1.57×`（省 3.9 ms）** | — |
+| **端到端单轮草稿总耗时** | **`10.80 ms`** | **`4.80 ms`** | **`5.30 ms`** | **`6.80 ms`** | **验收红线：`< 7.0 ms`** |
+| **相对 CPU 基线净加速** | `1.00×` | **`2.25×`（省 6.0 ms）** | **`2.04×`（省 5.5 ms）** | **`1.59×`（省 4.0 ms）** | — |
 
 ### 4.3 盈亏平衡点分析
-1. **零拷贝是生死线**：若不做 `QnnMem_register` 持久共享环缓存，仅每轮拷贝 `10.56 MiB` KV Ring + 常规 FastRPC 唤醒（`~2.2 ms`）就会让 `FP8/W8A16` 总耗时突破 `8.6 ms`（**跌破 7.0 ms 验收线**），且 `W4A16` 净收益收缩近半。
+1. **零拷贝是生死线**：若不做 `QnnMem_register` 持久共享环缓存，仅每轮拷贝 `10.56 MiB` KV Ring + 常规 FastRPC 唤醒（`~2.2 ms`）就会让 `FP8/W8A16` 总耗时突破 `8.5 ms`（**跌破 7.0 ms 验收线**），且 `W4A16` 净收益收缩近半。
 2. **精度的真正成本是“期望接受长度（Expected AL）”**：
    - 假设主模型单次 `B=8` 验证耗时 `T_verify = 28 ms`，基线 `AL = 4.2` tokens/step：
      - CPU 基线有效吞吐：`(4.2 + 1) / (28 + 10.8) = 134.0 tok/s`；
      - 若 `W4A8` 虽快到 `4.8 ms`，但导致 `AL` 暴跌 15%（降至 `3.57`），则有效吞吐仅 `(3.57 + 1) / (28 + 4.8) = 139.3 tok/s`（仅 +4%，几乎白忙）；
-     - 若 `W4A16` 或 v79 原生 `FP8` 将 `AL` 下降控制在 `< 3%`（`AL >= 4.08`）且耗时 `5.3–6.9 ms`，则有效吞吐跃升至 **`146–153 tok/s`（净提速 +9% ~ +14%）**，且大幅释放 Oryon 大核热功耗预算，降低长对话降频。
+     - 若 `W4A16` 或 v79 原生 `FP8` 将 `AL` 下降控制在 `< 3%`（`AL >= 4.08`）且耗时 `5.3–6.8 ms`，则有效吞吐跃升至 **`146–153 tok/s`（净提速 +9% ~ +14%）**，且大幅释放 Oryon 大核热功耗预算，降低长对话降频。
 3. **`core_only` vs `core_plus_selector` 取舍**：
    - 二者回传带宽差距仅 `3.5 KB`（因 `fn_draft [7, 2048]` 仍需回 CPU 算共享 Hot-32K LM Head），但 `core_plus_selector` 能将 `selector.hidden_projection` 与 Layer 4 `final_norm` 融合在 HTP 8 MB VTCM 内一次完成，减少 CPU 一次激活量化与线程栅栏，**推荐默认采用 `core_plus_selector`**。
 
@@ -116,10 +116,10 @@ FP8_OVERRIDES_JSON=/path/to/dflash2_fp8.encodings \
 |---|---|---|
 | **目标瓶颈** | **Decode 阶段草稿延迟**（占推测解码步耗时 ~25–30%） | **Prefill 阶段 TTFT 与长上下文吞吐**（占首字延迟 90%+），以及大权重 MoE 访存气泡 |
 | **关键硬件机制** | QAIRT 静态图离线编译（`v79`, `8 MB VTCM`）、HMX 原生 FP8、`QnnMem_register` DMA-BUF 零拷贝 | 绕过 QNN 静态图限制，用 `dspqueue` 异步队列 + **`FASTRPC_MAP_FD_DELAYED` 动态映射滑窗**突破 Hexagon DSP **4 GiB 虚拟地址空间上限**，在 HVX/HMX 上直跑 `Q4_0`/`Q2_0` 2D Tiled GEMM，并用 **EStream 跨阶段专家预取**将路由下一层所需的 MoE 专家权重在当前层计算期间异步预拉入 LLC/VTCM |
-| **为什么 `FASTRPC_MAP_FD_DELAYED` 不可替代** | DFlash2 权重仅 ~130–256 MB，远小于 4 GiB，常规 `QnnMem_register` 即可常驻 | Qwen4 主模型（尤其 MoE 量化权重常达 `4–10 GB`）超过 DSP 单次 32-bit VA 映射上限（4 GiB）；唯有 `FASTRPC_MAP_FD_DELAYED` 按层/按专家组建立滑窗按需映射，才可能把完整主模型 Prefill 卸载到 SM8750 HTP |
+| **为什么 `FASTRPC_MAP_FD_DELAYED` 不可替代** | DFlash2 权重仅 ~133–236 MiB，远小于 4 GiB，常规 `QnnMem_register` 即可常驻 | Qwen4 主模型（尤其 MoE 量化权重常达 `4–10 GB`）超过 DSP 单次 32-bit VA 映射上限（4 GiB）；唯有 `FASTRPC_MAP_FD_DELAYED` 按层/按专家组建立滑窗按需映射，才可能把完整主模型 Prefill 卸载到 SM8750 HTP |
 | **对 Qwen4 MoE + EStream 的协同效应** | 仅加速 5 层稠密草稿器，无法改善主模型长 Prompt Prefill | Prefill 阶段 token 批量大（`N = 128..4096`），算术强度高，极度契合 HTP v79 `6×HVX + 1×HMX` 峰值算力；结合 EStream 跨阶段 MoE 专家预取，可将稀疏专家权重按路由预测提前异步搬运，压低 Prefill 流水线气泡 **30%–50%** |
 | **工程投入与风险** | **低–中（1–2 周）**：标准化 QAIRT 工具链、零侵入接口、回退 CPU 成本为零；主要风险在 W4 量化掉 AL | **高（6–10 周）**：需手写/移植 Hexagon C++ HVX/HMX `Q4_0`/`Q2_0` 2D 分块内核、维护 `dspqueue` 异步调度与 `FASTRPC_MAP_FD_DELAYED` 句柄生命周期、调试跨厂商 Android SELinux / unsigned skel 权限与热节流 |
-| **预期收益（Ace 5 Pro）** | Decode 侧单轮草稿 `10.8 ms -> 4.8–6.9 ms`，整机 Decode 净提速 `+10% ~ +15%`，CPU 功耗显著下降 | 长上下文 Prefill（`1K–8K` tokens）有望从 CPU 侧提升 **`2.5× ~ 4.0×`**（TTFT 骤降），且完全复用现有 GGUF `Q4_0`/`Q2_0` 权重文件，**0 额外内存拷贝与转换** |
+| **预期收益（Ace 5 Pro）** | Decode 侧单轮草稿 `10.8 ms -> 4.8–6.8 ms`，整机 Decode 净提速 `+10% ~ +15%`，CPU 功耗显著下降 | 长上下文 Prefill（`1K–8K` tokens）有望从 CPU 侧提升 **`2.5× ~ 4.0×`**（TTFT 骤降），且完全复用现有 GGUF `Q4_0`/`Q2_0` 权重文件，**0 额外内存拷贝与转换** |
 
 ### 5.2 推荐演进顺序（ROI 优先）
 1. **阶段 A（立即落地 — 路线 1，1–2 周）**：用本 PR 的 `qairt_npu/` 工具链在 Ace 5 Pro 上跑通 DFlash2 `core_plus_selector`（优先验证 `W4A16` 与 `FP8/W8A16`），以最低风险拿满 Decode 侧加速并验证 SM8750 `v79` DMA-BUF/RPCMEM 零拷贝基础设施。

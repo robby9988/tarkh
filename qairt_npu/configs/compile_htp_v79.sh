@@ -7,8 +7,9 @@
 #
 # Strictly follows aipc-toolkit guardrails:
 #   - Requires QAIRT_SDK_ROOT and QAIRT_TMP_DIR (when /tmp is small tmpfs)
-#   - Compiles host model library for x86_64-linux-clang, then runs offline
-#     qnn-context-binary-generator targeting SM8750 (soc_id=69, dsp_arch=v79)
+#   - Uses --preserve_io (both layout + datatype) for baseline bring-up
+#   - Passes --model libQnnModelDlc.so alongside --dlc_path for offline context
+#     binary generation targeting SM8750 (soc_id=69, dsp_arch=v79, vtcm_mb=8)
 #   - Never falls back to QnnCpu for unsupported operators
 # =============================================================================
 set -euo pipefail
@@ -24,23 +25,49 @@ if [[ -z "${QAIRT_SDK_ROOT:-}" ]]; then
   exit 1
 fi
 
-export QAIRT_TMP_DIR="${QAIRT_TMP_DIR:-${OUT_DIR}/tmp}"
-mkdir -p "${OUT_DIR}" "${QAIRT_TMP_DIR}"
+if [[ ! -f "${ONNX_MODEL}" ]]; then
+  echo "[ERROR] ONNX model not found: ${ONNX_MODEL}" >&2
+  exit 1
+fi
 
-STEM="$(basename "${ONNX_MODEL}" .onnx)"
-CONF_FILE="qairt_npu/configs/htp_v79_sm8750_${PRECISION}.conf"
-if [[ ! -f "${CONF_FILE}" ]]; then
+CONF_TEMPLATE="qairt_npu/configs/htp_v79_sm8750_${PRECISION}.conf"
+if [[ ! -f "${CONF_TEMPLATE}" ]]; then
   echo "[ERROR] Unknown precision profile '${PRECISION}'. Expected: w4a16 | w4a8 | fp8_w8a16" >&2
   exit 1
 fi
 
-# Resolve absolute backend extension wrapper JSON
-EXT_JSON="${OUT_DIR}/htp_v79_sm8750_${PRECISION}_ext.resolved.json"
+if [[ "${PRECISION}" != "fp8_w8a16" || -z "${FP8_OVERRIDES_JSON:-}" ]]; then
+  if [[ ! -f "${CALIB_LIST}" ]]; then
+    echo "[ERROR] Calibration list not found: ${CALIB_LIST}" >&2
+    echo "        Generate real calibration samples or run export_onnx.py --calib-samples 16" >&2
+    exit 1
+  fi
+fi
+
+export QAIRT_TMP_DIR="${QAIRT_TMP_DIR:-${OUT_DIR}/tmp}"
+mkdir -p "${OUT_DIR}" "${QAIRT_TMP_DIR}"
+
+STEM="$(basename "${ONNX_MODEL}" .onnx)"
+
+# Materialize a per-graph .conf with graph_names matching ${STEM} so core_only,
+# core_plus_selector, and context_update all compile cleanly without graph-name mismatch.
+RESOLVED_CONF="${OUT_DIR}/htp_v79_sm8750_${PRECISION}_${STEM}.resolved.conf"
+python3 - "${CONF_TEMPLATE}" "${RESOLVED_CONF}" "${STEM}" << 'PYEOF'
+import json, sys
+src, dst, graph_name = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, encoding="utf-8") as f:
+    cfg = json.load(f)
+cfg["graphs"][0]["graph_names"] = [graph_name]
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+PYEOF
+
+EXT_JSON="${OUT_DIR}/htp_v79_sm8750_${PRECISION}_${STEM}_ext.resolved.json"
 cat > "${EXT_JSON}" <<EOF
 {
   "backend_extensions": {
     "shared_library_path": "${QAIRT_SDK_ROOT}/lib/${HOST_ARCH}/libQnnHtpNetRunExtensions.so",
-    "config_file_path": "$(realpath "${CONF_FILE}")"
+    "config_file_path": "$(realpath "${RESOLVED_CONF}")"
   }
 }
 EOF
@@ -60,7 +87,7 @@ DLC_QUANT="${OUT_DIR}/${STEM}_${PRECISION}.dlc"
 "${QAIRT_SDK_ROOT}/bin/${HOST_ARCH}/qairt-converter" \
   --input_network "${ONNX_MODEL}" \
   --output_path "${DLC_FP32}" \
-  --preserve_io datatype
+  --preserve_io
 
 case "${PRECISION}" in
   w4a16)
@@ -95,7 +122,7 @@ case "${PRECISION}" in
         --input_network "${ONNX_MODEL}" \
         --quantization_overrides "${FP8_OVERRIDES_JSON}" \
         --float_bitwidth 16 \
-        --preserve_io datatype \
+        --preserve_io \
         --output_path "${DLC_QUANT}"
     else
       echo "[INFO] FP8_OVERRIDES_JSON not set -> building W8A16 high-acceptance profile for SM8750 v79"
@@ -117,6 +144,7 @@ echo "=== [4/5] Offline Context Binary Generation (SM8750 / soc_id=69 / v79 / 8 
 BIN_STEM="${STEM}_${PRECISION}_sm8750_v79"
 "${QAIRT_SDK_ROOT}/bin/${HOST_ARCH}/qnn-context-binary-generator" \
   --backend "${QAIRT_SDK_ROOT}/lib/${HOST_ARCH}/libQnnHtp.so" \
+  --model "${QAIRT_SDK_ROOT}/lib/${HOST_ARCH}/libQnnModelDlc.so" \
   --dlc_path "${DLC_QUANT}" \
   --binary_file "${BIN_STEM}" \
   --output_dir "${OUT_DIR}" \
