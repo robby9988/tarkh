@@ -23,9 +23,10 @@ qc::StepDecision dec;
 int32_t next_id = sampler.sample(q4.logits(), &dec);
 
 // 2) 解码循环内（main.cpp:424-436）：Suffix 钩子 + 动态 spec-k + 分段 moe-thresh
+//    force_close_think 激活时 dec.recommended_spec_k == 0，自动跳过草稿直接单步注入 \n</think>\n
 const int s_n = suffix.propose(hist, next_id, max_lookup, cand + 1, &mlen, /*min_mlen=*/3);
 sampler.observe_suffix_match(mlen);
-const int eff_spec_k = std::min(spec_k, dec.recommended_spec_k);
+const int eff_spec_k = dec.force_close_think ? 0 : std::min(spec_k, dec.recommended_spec_k);
 const int k_try = std::min({df2.max_drafts(), eff_spec_k, rem - 1});
 q4.set_moe_drop_thresh(dec.recommended_moe_thresh);
 
@@ -49,7 +50,7 @@ sampler.set_initial_phase(in_thinking ? qc::GenPhase::IN_THINK : qc::GenPhase::P
 qc::StepDecision dec;
 int32_t next_id = sampler.sample(engine_.logits(), &dec);
 engine_.set_moe_drop_thresh(dec.recommended_moe_thresh);
-// DFlash2 / MTP 草稿深度上限使用 std::min(spec_k_, dec.recommended_spec_k)
+// DFlash2 / MTP 草稿深度上限使用 dec.force_close_think ? 0 : std::min(spec_k_, dec.recommended_spec_k)
 ```
 
 ## 独立自检命令

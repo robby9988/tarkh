@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 static int g_tests_run    = 0;
@@ -105,7 +106,19 @@ static void test_entropy_tri_control() {
     CHECK(d_high.recommended_spec_k >= 2 && d_high.recommended_spec_k <= 3);
     CHECK_NEAR(d_high.recommended_moe_thresh, cfg.moe_thresh_full, 1e-6f);
 
-    // 3. ANSWER phase: temp strictly <= t_answer (0.60), moe_thresh always 0.0 (full experts)
+    // 3. Monotonic & continuous MoE thresh ramp across intermediate entropies
+    float prev_moe = cfg.moe_thresh_think_low;
+    for (int step = 0; step <= 20; ++step) {
+        const float peak = 10.0f - 0.5f * static_cast<float>(step);
+        std::vector<float> sweep(128, 0.0f);
+        sweep[0] = peak;
+        qc::StepDecision ds = sampler.evaluate(sweep);
+        CHECK(ds.recommended_moe_thresh <= prev_moe + 1e-6f);
+        CHECK(ds.recommended_moe_thresh >= 0.0f);
+        prev_moe = ds.recommended_moe_thresh;
+    }
+
+    // 4. ANSWER phase: temp strictly <= t_answer (0.60), moe_thresh always 0.0 (full experts)
     sampler.on_token(cfg.think_end_id);
     CHECK(sampler.phase() == qc::GenPhase::ANSWER);
 
@@ -159,7 +172,7 @@ static void test_min_p_truncation_and_presence_penalty() {
     CHECK(seen_1 > 0);
     CHECK(seen_tail == 0);  // Zero long-tail noise tokens ever sampled
 
-    // Verify presence_penalty demotes recently seen token
+    // Verify presence_penalty demotes recently seen token AND evaluate/sample norm_entropy stay aligned
     cfg.presence_penalty = 3.0f;
     cfg.min_p            = 0.50f;
     sampler.configure(cfg, qc::GenPhase::ANSWER);
@@ -167,9 +180,19 @@ static void test_min_p_truncation_and_presence_penalty() {
     tie_logits[10] = 5.0f;
     tie_logits[11] = 4.5f;
     sampler.on_token(10);  // Token 10 is now in presence window -> penalized to 2.0 < 4.5
-    qc::StepDecision dec_p;
-    int32_t tok_p = sampler.sample(tie_logits, &dec_p, /*auto_advance=*/false);
+    qc::StepDecision dec_eval = sampler.evaluate(tie_logits);
+    qc::StepDecision dec_samp;
+    int32_t tok_p = sampler.sample(tie_logits, &dec_samp, /*auto_advance=*/false);
     CHECK(tok_p == 11);
+    CHECK_NEAR(dec_eval.norm_entropy, dec_samp.norm_entropy, 1e-5f);
+
+    // NaN guard: NaN logits must be ignored without corrupting Top-K selection
+    std::vector<float> nan_logits(128, -5.0f);
+    nan_logits[0]  = std::numeric_limits<float>::quiet_NaN();
+    nan_logits[42] = 8.0f;
+    nan_logits[99] = std::numeric_limits<float>::quiet_NaN();
+    int32_t tok_nan = sampler.sample(nan_logits, nullptr, /*auto_advance=*/false);
+    CHECK(tok_nan == 42);
 }
 
 static void test_loop_circuit_breaker_and_recovery() {
@@ -213,18 +236,22 @@ static void test_loop_circuit_breaker_and_recovery() {
         qc::StepDecision ds;
         int32_t t = sampler.sample(trap_logits, &ds, /*auto_advance=*/true);
         if (t == 77) ++escaped;
-        // Feed non-looping logits after first escape so kick can naturally decay
         trap_logits[77] = -5.0f;
         trap_logits[80 + step] = 6.0f;
     }
     CHECK(escaped >= 1);
 
-    // After 16 tokens of non-looping output, kick pulse must have decayed cleanly
+    // After 16 tokens of non-looping output, kick pulse decays cleanly AND
+    // emitting the old 4-gram once later does NOT false-trigger Kick #2 (ring was cleared)
     auto clean_logits = make_peaked_logits(128, 99, 12.0f);
     qc::StepDecision d_after = sampler.evaluate(clean_logits);
     CHECK(!d_after.loop_kick_active);
     CHECK(d_after.kick_remaining == 0);
     CHECK_NEAR(d_after.effective_temp, cfg.t_think_low, 1e-4f);
+
+    for (int k = 0; k < 4; ++k) sampler.on_token(pattern[k]);
+    CHECK(sampler.stats().loop_kicks_triggered == 1);
+    CHECK(!sampler.evaluate(clean_logits).loop_kick_active);
 
     // 2. SuffixDrafterV5 hook test
     sampler.reset(qc::GenPhase::IN_THINK);
@@ -234,13 +261,16 @@ static void test_loop_circuit_breaker_and_recovery() {
     CHECK(sampler.evaluate(clean_logits).loop_kick_active);
 
     // 3. Repeated unbreakable loops exceed max_kicks_before_close -> force_close_think
+    //    and stats_.loop_kicks_triggered equals exactly max_kicks_before_close (3), not 4!
     sampler.reset(qc::GenPhase::IN_THINK);
-    for (int step = 0; step < 90; ++step) {
+    for (int step = 0; step < 120; ++step) {
         sampler.on_token(pattern[step % 4]);
     }
     qc::StepDecision d_esc = sampler.evaluate(clean_logits);
     CHECK(d_esc.force_close_think);
+    CHECK(d_esc.recommended_spec_k == 0);
     CHECK(d_esc.forced_token == cfg.newline_id || d_esc.forced_token == cfg.think_end_id);
+    CHECK(sampler.stats().loop_kicks_triggered == cfg.max_kicks_before_close);
 }
 
 static void test_think_budget_force_close() {
@@ -263,19 +293,22 @@ static void test_think_budget_force_close() {
     auto dummy_logits = make_peaked_logits(256, 5, 10.0f);
     qc::StepDecision d1, d2, d3, d4;
 
-    // Smooth injection: '\n' -> '</think>' -> '\n'
+    // Smooth injection: '\n' -> '</think>' -> '\n', with recommended_spec_k == 0
     int32_t t1 = sampler.sample(dummy_logits, &d1);
     CHECK(d1.force_close_think);
+    CHECK(d1.recommended_spec_k == 0);
     CHECK(t1 == cfg.newline_id);
     CHECK(sampler.phase() == qc::GenPhase::IN_THINK);
 
     int32_t t2 = sampler.sample(dummy_logits, &d2);
     CHECK(d2.force_close_think);
+    CHECK(d2.recommended_spec_k == 0);
     CHECK(t2 == cfg.think_end_id);
     CHECK(sampler.phase() == qc::GenPhase::ANSWER);
 
     int32_t t3 = sampler.sample(dummy_logits, &d3);
     CHECK(d3.force_close_think);
+    CHECK(d3.recommended_spec_k == 0);
     CHECK(t3 == cfg.newline_id);
     CHECK(sampler.phase() == qc::GenPhase::ANSWER);
 
@@ -315,7 +348,6 @@ static void test_greedy_determinism_gate() {
         std::vector<int32_t> trace;
         for (int step = 0; step < 120; ++step) {
             std::vector<float> logits(256, -1.0f);
-            // Deliberately create high-entropy near-ties and repeating winner
             for (int j = 0; j < 64; ++j) logits[j] = 1.0f;
             const int32_t expected = (step % 4 == 0) ? 17 : (step % 64);
             logits[expected] = 1.05f;

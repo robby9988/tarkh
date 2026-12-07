@@ -4,7 +4,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace qc {
@@ -237,12 +236,12 @@ public:
             return dec;
         }
 
-        // Pending smooth force-close sequence (\n</think>\n)
+        // Pending smooth force-close sequence (\n</think>\n): skip speculative drafting
         if (close_idx_ < close_len_) {
             dec.force_close_think      = true;
             dec.forced_token           = close_queue_[close_idx_];
             dec.effective_temp         = 0.0f;
-            dec.recommended_spec_k     = cfg_.spec_k_min;
+            dec.recommended_spec_k     = 0;
             dec.recommended_moe_thresh = cfg_.moe_thresh_full;
             dec.kept_after_min_p       = 1;
             dec.kept_after_top_p       = 1;
@@ -281,7 +280,7 @@ public:
             return best;
         }
 
-        // Smooth force-close injection (\n -> </think> -> \n)
+        // Smooth force-close injection (\n -> </think> -> \n): skip speculative drafting
         if (close_idx_ < close_len_) {
             const int32_t forced = close_queue_[close_idx_];
             if (out_decision) {
@@ -290,7 +289,7 @@ public:
                 dec.force_close_think      = true;
                 dec.forced_token           = forced;
                 dec.effective_temp         = 0.0f;
-                dec.recommended_spec_k     = cfg_.spec_k_min;
+                dec.recommended_spec_k     = 0;
                 dec.recommended_moe_thresh = cfg_.moe_thresh_full;
                 dec.kept_after_min_p       = 1;
                 dec.kept_after_top_p       = 1;
@@ -303,13 +302,18 @@ public:
             return forced;
         }
 
-        // Step 1: Zero-heap Top-K extraction (apply penalties during scan if active)
+        // Step 1: Zero-heap Top-K extraction (pre-filtered before hash lookup when penalized)
         const bool need_pen = (cfg_.presence_penalty > 0.0f) ||
                               (kick_remaining_ > 0 && cfg_.kick_rep_penalty > 1.0f);
         std::array<LogitItem, kTopK> topk;
         const int k_n = extract_topk(logits, vocab_size, topk, need_pen);
+        if (k_n <= 0) {
+            if (out_decision) *out_decision = StepDecision{};
+            if (auto_advance) on_token(0);
+            return 0;
+        }
 
-        // Step 2: Normalized Shannon entropy H_t in [0, 1] & tri-control decision
+        // Step 2: Normalized Shannon entropy H_t in [0, 1] over unpenalized raw logits
         const float h_norm = compute_norm_entropy(topk, k_n);
         StepDecision dec;
         dec.phase = phase_;
@@ -398,8 +402,9 @@ public:
 
 private:
     struct LogitItem {
-        float   logit = -1e30f;
-        int32_t id    = 0;
+        float   logit     = -1e30f;  // Penalized logit used for ranking & sampling
+        float   raw_logit = -1e30f;  // Unpenalized logit used for consistent H_t
+        int32_t id        = 0;
     };
 
     struct PresenceSlot {
@@ -542,12 +547,15 @@ private:
     void trigger_loop_kick() noexcept {
         if (kick_remaining_ > 0) return;  // Already in an active kick pulse
         ++kick_count_;
-        ++stats_.loop_kicks_triggered;
         if (cfg_.max_kicks_before_close > 0 && kick_count_ > cfg_.max_kicks_before_close) {
             arm_force_close();
             return;
         }
+        ++stats_.loop_kicks_triggered;
         kick_remaining_ = std::max(1, cfg_.kick_duration_tokens);
+        // Clear pre-kick history so post-kick trajectory is judged cleanly without stale false hits
+        loop_head_  = 0;
+        loop_count_ = 0;
     }
 
     void arm_force_close() noexcept {
@@ -568,7 +576,9 @@ private:
         }
     }
 
-    // Zero-heap Top-K selection sorted descending by (optionally penalized) logit
+    // Zero-heap Top-K selection sorted descending by (optionally penalized) logit.
+    // Fast-path: because penalties only decrease logits (v_pen <= v_raw), we skip
+    // hash lookups whenever filled == k_cap and v_raw <= min_val.
     int extract_topk(const float * logits, int vocab_size,
                      std::array<LogitItem, kTopK> & out,
                      bool apply_penalties) const noexcept {
@@ -581,7 +591,11 @@ private:
         const bool use_kick = apply_penalties && (kick_remaining_ > 0) && (cfg_.kick_rep_penalty > 1.0f);
 
         for (int32_t i = 0; i < vocab_size; ++i) {
-            float v = logits[i];
+            const float raw_v = logits[i];
+            if (!(raw_v == raw_v)) continue;  // Guard against NaN logits
+            if (filled == k_cap && raw_v <= min_val) continue;
+
+            float v = raw_v;
             if (use_pres || use_kick) {
                 const int cnt = presence_count(i);
                 if (cnt > 0) {
@@ -591,15 +605,16 @@ private:
                     }
                 }
             }
+
             if (filled < k_cap) {
-                out[filled] = {v, i};
+                out[filled] = {v, raw_v, i};
                 if (filled == 0 || v < min_val) {
                     min_val = v;
                     min_idx = filled;
                 }
                 ++filled;
             } else if (v > min_val) {
-                out[min_idx] = {v, i};
+                out[min_idx] = {v, raw_v, i};
                 // Refresh minimum in fixed 64-element array
                 min_val = out[0].logit;
                 min_idx = 0;
@@ -623,11 +638,14 @@ private:
     // Normalized Shannon entropy H_t in [0, 1] over Top-K raw distribution (T = 1.0)
     static float compute_norm_entropy(const std::array<LogitItem, kTopK> & topk, int k_n) noexcept {
         if (k_n <= 1) return 0.0f;
-        const float max_l = topk[0].logit;
+        float max_l = topk[0].raw_logit;
+        for (int i = 1; i < k_n; ++i) {
+            if (topk[i].raw_logit > max_l) max_l = topk[i].raw_logit;
+        }
         std::array<float, kTopK> p;
         float sum = 0.0f;
         for (int i = 0; i < k_n; ++i) {
-            const float w = std::exp(topk[i].logit - max_l);
+            const float w = std::exp(topk[i].raw_logit - max_l);
             p[i] = w;
             sum += w;
         }
@@ -665,7 +683,7 @@ private:
                 static_cast<int>(std::lround(kf)), cfg_.spec_k_min, cfg_.spec_k_max);
         }
 
-        // 2. Phase-aware dynamic temperature & MoE pruning threshold
+        // 2. Phase-aware dynamic temperature & continuous MoE pruning threshold
         switch (phase_) {
             case GenPhase::IN_THINK: {
                 float t = cfg_.t_think_low + alpha * (cfg_.t_think - cfg_.t_think_low);
@@ -680,9 +698,15 @@ private:
                 } else if (alpha <= 0.25f) {
                     // Low-entropy smooth stretch: aggressive MoE pruning (-25%..35% BW)
                     dec.recommended_moe_thresh = cfg_.moe_thresh_think_low;
+                } else if (alpha <= 0.55f) {
+                    // Continuous linear ramp: moe_thresh_think_low -> moe_thresh_think_mid
+                    const float beta = (alpha - 0.25f) / 0.30f;
+                    dec.recommended_moe_thresh =
+                        cfg_.moe_thresh_think_low * (1.0f - beta) +
+                        cfg_.moe_thresh_think_mid * beta;
                 } else {
-                    // Mid-entropy smooth ramp from moe_thresh_think_mid -> moe_thresh_full
-                    const float beta = (alpha - 0.25f) / 0.60f;
+                    // Continuous linear ramp: moe_thresh_think_mid -> moe_thresh_full
+                    const float beta = (alpha - 0.55f) / 0.30f;
                     dec.recommended_moe_thresh =
                         cfg_.moe_thresh_think_mid * (1.0f - beta) +
                         cfg_.moe_thresh_full * beta;
