@@ -262,6 +262,12 @@ public:
         vkFlushMappedMemoryRanges_(dev_, 1, &mr);
     }
 
+    void invalidate_uma(const Buf & b) {
+        if (!ready_ || !b.mem || !b.non_coherent || b.is_ahb || b.is_host_import || !vkInvalidateMappedMemoryRanges_) return;
+        VkMappedMemoryRange mr { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, VK_WHOLE_SIZE };
+        vkInvalidateMappedMemoryRanges_(dev_, 1, &mr);
+    }
+
     void free_uma(Buf & b) { if (ready_) free_buf(b); }
 
     // Asynchronous double-buffered submit for pre-resident Buf (Path 1A or pack_dense UMA).
@@ -528,6 +534,7 @@ public:
         LOAD_D(vkMapMemory);
         LOAD_D(vkUnmapMemory);
         LOAD_D(vkFlushMappedMemoryRanges);
+        LOAD_D(vkInvalidateMappedMemoryRanges);
         LOAD_D(vkCreateShaderModule);
         LOAD_D(vkDestroyShaderModule);
         LOAD_D(vkCreateDescriptorSetLayout);
@@ -918,6 +925,7 @@ private:
     PFN_vkMapMemory vkMapMemory_ = nullptr;
     PFN_vkUnmapMemory vkUnmapMemory_ = nullptr;
     PFN_vkFlushMappedMemoryRanges vkFlushMappedMemoryRanges_ = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges vkInvalidateMappedMemoryRanges_ = nullptr;
     PFN_vkCreateShaderModule vkCreateShaderModule_ = nullptr;
     PFN_vkDestroyShaderModule vkDestroyShaderModule_ = nullptr;
     PFN_vkCreateDescriptorSetLayout vkCreateDescriptorSetLayout_ = nullptr;
@@ -995,6 +1003,14 @@ private:
         ahb_props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
         if (vkGetAndroidHardwareBufferPropertiesANDROID_(dev_, ahb, &ahb_props) != VK_SUCCESS ||
             ahb_props.memoryTypeBits == 0) {
+            vkDestroyBuffer_(dev_, out.buf, nullptr);
+            ahb_release_(ahb);
+            out = {};
+            return false;
+        }
+        VkMemoryRequirements mr {};
+        vkGetBufferMemoryRequirements_(dev_, out.buf, &mr);
+        if (mr.size > ahb_props.allocationSize) {
             vkDestroyBuffer_(dev_, out.buf, nullptr);
             ahb_release_(ahb);
             out = {};
@@ -1111,6 +1127,11 @@ private:
             return false;
         }
 
+        if (target.buf != VK_NULL_HANDLE) {
+            free_buf(target);
+            pool_allocated_bytes_ -= old_sz;
+        }
+
         Buf fresh;
         bool ok = false;
 #if QC_HAS_ANDROID_AHB
@@ -1123,10 +1144,6 @@ private:
         }
         if (!ok) return false;
 
-        if (target.buf != VK_NULL_HANDLE) {
-            free_buf(target);
-            pool_allocated_bytes_ -= old_sz;
-        }
         target = fresh;
         pool_allocated_bytes_ += aligned_sz;
         return true;
@@ -1134,13 +1151,9 @@ private:
 
     bool ensure_slot_w(StreamSlot & slot, size_t w_need) {
         if (slot.w_buf.size >= w_need && slot.w_buf.buf != VK_NULL_HANDLE) return true;
-        const size_t old_w = slot.w_buf.size;
-        if (!alloc_pool_buf(w_need, slot.w_buf)) return false;
-        if (slot.w_buf.size != old_w) {
-            slot.cached_w_ptr = nullptr;
-            slot.cached_w_bytes = 0;
-        }
-        return true;
+        slot.cached_w_ptr = nullptr;
+        slot.cached_w_bytes = 0;
+        return alloc_pool_buf(w_need, slot.w_buf);
     }
 
     bool ensure_slot_xy(StreamSlot & slot, size_t x_need, size_t y_need) {
@@ -1198,6 +1211,7 @@ private:
         }
 #endif
         if (!src.mapped) return;
+        if (src.non_coherent) invalidate_uma(src);
         const auto * ym = static_cast<const float *>(src.mapped);
         for (int b = 0; b < B; ++b) std::memcpy(ys[b], ym + size_t(b) * M, size_t(M) * sizeof(float));
     }
@@ -1218,6 +1232,15 @@ private:
         uint32_t pc[3] = { M, K / 32u, static_cast<uint32_t>(B) };
         vkCmdPushConstants_(slot.cmd, layout_gemm_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
         vkCmdDispatch_(slot.cmd, ((M / 4u) + 63u) / 64u, (static_cast<uint32_t>(B) + 3u) / 4u, 1u);
+        // Ensure Adreno 830's 12 MB shared L2 flushes YBuf writes to DRAM before host readback.
+        VkMemoryBarrier mb {};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier_(slot.cmd,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 1, &mb, 0, nullptr, 0, nullptr);
         vkEndCommandBuffer_(slot.cmd);
 
         vkResetFences_(dev_, 1, &slot.fence);
@@ -1449,6 +1472,7 @@ public:
     bool alloc_uma(size_t, Buf &, bool = true) { return false; }
     bool import_host_ptr_ro(const void *, size_t, Buf &) { return false; }
     void flush_uma(const Buf &) {}
+    void invalidate_uma(const Buf &) {}
     void free_uma(Buf &) {}
     int gemm_packed_q4_buf_submit(const Buf &, uint32_t, uint32_t, const float * const *, int) { return -1; }
     int gemm_packed_q4_stream_submit(const void *, size_t, uint32_t, uint32_t, const float * const *, int) { return -1; }
