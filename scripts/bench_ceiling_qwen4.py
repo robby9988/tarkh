@@ -389,16 +389,22 @@ def parse_gguf_component_overrides(gguf_path: str) -> Dict[str, float]:
     """
     if not os.path.isfile(gguf_path):
         raise FileNotFoundError(f"GGUF file not found: {gguf_path}")
-    # Map GGUF ggml_type enum to bytes/elem
+    # Map GGUF ggml_type / Tarkh TensorType enum (quanta_core/gguf.hpp) to bytes/elem
     ggml_bpe = {
-        0: 4.0,            # F32
-        1: 2.0,            # F16
-        2: 18.0 / 32.0,    # Q4_0
-        8: 34.0 / 32.0,    # Q8_0
-        10: 84.0 / 256.0,  # Q2_K
-        11: 110.0 / 256.0, # Q3_K
-        12: 144.0 / 256.0, # Q4_K
-        30: 2.0,           # BF16
+        0: 4.0,             # F32
+        1: 2.0,             # F16
+        2: 18.0 / 32.0,     # Q4_0
+        8: 34.0 / 32.0,     # Q8_0
+        10: 84.0 / 256.0,   # Q2_K
+        11: 110.0 / 256.0,  # Q3_K
+        12: 144.0 / 256.0,  # Q4_K
+        13: 176.0 / 256.0,  # Q5_K
+        14: 210.0 / 256.0,  # Q6_K
+        15: 292.0 / 256.0,  # Q8_K
+        30: 2.0,            # BF16
+        40: 36.0 / 64.0,    # NVFP4
+        41: 18.0 / 128.0,   # Tarkh Q1_0
+        42: 18.0 / 64.0,    # Tarkh Q2_0
     }
     buckets = {
         "deltanet": 0.0,
@@ -447,7 +453,6 @@ def parse_gguf_component_overrides(gguf_path: str) -> Dict[str, float]:
             elems = 1
             for d in dims:
                 elems *= d
-            # Tarkh Q2_0 custom type fallback to 18/64 if unknown expert quant
             bpe = ggml_bpe.get(ttype, QUANT_BYTES_PER_ELEM["Q2_0"] if "exps" in name else QUANT_BYTES_PER_ELEM["Q4_0"])
             nbytes = elems * bpe
             if "attn_qkv_gate" in name or "ssm_" in name:
@@ -692,7 +697,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     measured: Optional[Dict[str, Any]] = None
     if args.measured:
         with open(args.measured, "r", encoding="utf-8") as f:
-            measured = json.load(f)
+            raw_m = json.load(f)
+        if isinstance(raw_m, dict) and "model" in raw_m and raw_m["model"] not in raw_m:
+            measured = {str(raw_m["model"]): raw_m}
+        else:
+            measured = raw_m
     elif args.dry_run:
         measured = {
             "96E-Turbo": {"tg_b1": 28.4, "tg_df2": 42.1, "spec_k": 3, "pp256": 82.5},

@@ -92,7 +92,7 @@ def build_command(
         "--moe-k-min", str(moe_k_min),
         "--no-spec",
     ]
-    if args.no_pack_dense:
+    if not args.pack_dense:
         core_cmd.append("--no-pack-dense")
     if args.extra_args:
         core_cmd.extend(shlex.split(args.extra_args))
@@ -230,7 +230,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--repeats", type=int, default=3, help="Repeats per grid point (default: 3; run 0 warmup discarded if >=3).")
     p.add_argument("--thresh-grid", default="0.0,0.01,0.02,0.03,0.05,0.08", help="Comma-separated --moe-thresh values.")
     p.add_argument("--k-min-grid", default="4,5,6,8", help="Comma-separated --moe-k-min values.")
-    p.add_argument("--no-pack-dense", action="store_true", default=True, help="Pass --no-pack-dense (default: True for Q4PACK4R).")
+    p.add_argument("--pack-dense", action=argparse.BooleanOptionalAction, default=False, help="Enable runtime dense packing (default: --no-pack-dense for Q4PACK4R).")
     p.add_argument("--extra-args", default="", help="Extra CLI args forwarded to quanta_core.")
     p.add_argument("--prompts-json", default=None, help="Optional JSON overriding en/zh/code prompt_ids.")
     p.add_argument("--output-json", default=None, help="Optional output path for structured JSON results.")

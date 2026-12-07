@@ -488,9 +488,9 @@ def run_single_quanta(
     if taskset:
         core_cmd = f"taskset {shlex.quote(taskset)} {core_cmd}"
 
-    # Sample RssAnon/VmSwap peak via lightweight background shell monitor during run
+    # Sample RssAnon/VmSwap peak directly on quanta_core PID (no extra subshell wrapper!)
     wrapped = (
-        f"({core_cmd}) & PID=$!; "
+        f"{core_cmd} & PID=$!; "
         f"MAX_RSS=0; MAX_SWP=0; "
         f"while kill -0 $PID 2>/dev/null; do "
         f"  if [ -r /proc/$PID/status ]; then "
@@ -554,6 +554,42 @@ def run_single_quanta(
         gen_ids=gen_ids,
         raw_stdout=out,
     )
+
+
+def run_prefill_bench_256(
+    adb: AdbClient,
+    binary: str,
+    model: str,
+    threads: int,
+    taskset: Optional[str],
+    extra_args: str,
+    dry_run_seed: int = 0,
+    dry_run_bias: float = 1.0,
+) -> float:
+    """Run quanta_core --prefill-bench 256 for true 256-token prefill throughput."""
+    if adb.dry_run:
+        rng = random.Random(777 + dry_run_seed)
+        return round(81.5 * dry_run_bias * rng.uniform(0.985, 1.015), 2)
+    cmd_parts = [
+        binary,
+        "--model", model,
+        "--threads", str(threads),
+        "--prefill-bench", "256",
+        "--repeats", "1",
+    ]
+    if extra_args:
+        cmd_parts.extend(shlex.split(extra_args))
+    core_cmd = " ".join(shlex.quote(x) for x in cmd_parts)
+    if taskset:
+        core_cmd = f"taskset {shlex.quote(taskset)} {core_cmd}"
+    rc, out, _err = adb.shell(core_cmd, timeout=180)
+    if rc != 0:
+        return 0.0
+    for line in out.splitlines():
+        m = RE_PREFILL_BENCH.search(line)
+        if m:
+            return float(m.group(4))
+    return 0.0
 
 
 def iqr_stats(values: Sequence[float]) -> Dict[str, float]:
@@ -639,15 +675,23 @@ def cmd_ab(args: argparse.Namespace) -> int:
     if args.thermal_stress > 0:
         print(f"## 连续热态背靠背压测 (`--thermal-stress {args.thermal_stress}` · 域=`{args.domain}`)")
         print("")
-        print("| 轮次 | `pp` (t/s) | `tg` (t/s) | DF2 Acc | AL | Prime GHz | Perf GHz | GPU MHz | DDR MHz | 电池 °C | `RssAnon` | `VmSwap` | `majflt` | PSI full |")
+        print("| 轮次 | `pp256` (t/s) | `tg` (t/s) | DF2 Acc | AL | Prime GHz | Perf GHz | GPU MHz | DDR MHz | 电池 °C | `RssAnon` | `VmSwap` | `majflt` | PSI full |")
         print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         rounds_log: List[Dict[str, Any]] = []
         for r in range(1, args.thermal_stress + 1):
+            active_args = args.candidate_args or args.control_args
             rm = run_single_quanta(
                 adb, args.binary, args.model, args.threads, args.taskset,
-                args.decode, prompt_ids, args.candidate_args or args.control_args,
+                args.decode, prompt_ids, active_args,
                 dflash2=args.dflash2, dry_run_seed=100 + r, dry_run_bias=max(0.94, 1.0 - 0.005 * r),
             )
+            if args.pp256:
+                pp256_val = run_prefill_bench_256(
+                    adb, args.binary, args.model, args.threads, args.taskset,
+                    active_args, dry_run_seed=100 + r, dry_run_bias=max(0.94, 1.0 - 0.005 * r),
+                )
+                if pp256_val > 0.0:
+                    rm.pp_tps = pp256_val
             sn = collect_system_snapshot(adb, round_idx=r)
             prime_ghz = next((c.cur_freq_khz / 1e6 for c in sn.cpu_clusters if c.role == "Prime"), 0.0)
             perf_ghz = next((c.cur_freq_khz / 1e6 for c in sn.cpu_clusters if c.role == "Perf"), 0.0)
@@ -664,7 +708,7 @@ def cmd_ab(args: argparse.Namespace) -> int:
         last_tg = rounds_log[-1]["metrics"]["tg_tps"]
         decay_pct = 100.0 * (last_tg - first_tg) / max(1e-6, first_tg)
         print("")
-        print(f"- **10 轮热态衰减**: Round 1 `{first_tg:.2f}` -> Round {args.thermal_stress} `{last_tg:.2f}` (`{decay_pct:+.2f}%`)")
+        print(f"- **{args.thermal_stress} 轮热态衰减**: Round 1 `{first_tg:.2f}` -> Round {args.thermal_stress} `{last_tg:.2f}` (`{decay_pct:+.2f}%`)")
         append_ledger(args.ledger, {"mode": "thermal_stress", "rounds": rounds_log})
         return 0
 
@@ -873,6 +917,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--control-args", default="--no-pack-dense", help="CLI args for Control (A1/A2).")
     p_ab.add_argument("--candidate-args", default="--no-pack-dense --ple-cache-mib 512", help="CLI args for Candidate (B).")
     p_ab.add_argument("--thermal-stress", type=int, default=0, help="Run N back-to-back thermal stress rounds (e.g. 10).")
+    p_ab.add_argument("--pp256", action=argparse.BooleanOptionalAction, default=True, help="Measure true 256-token prefill via --prefill-bench 256 (default: True).")
     p_ab.add_argument("--strict-env", action="store_true", help="Abort if preflight reports [ALERT].")
     p_ab.add_argument("--ledger", default=None, help="Optional path to append JSONL ledger entries.")
     p_ab.set_defaults(func=cmd_ab)
@@ -887,7 +932,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--decode", type=int, default=64)
     p_q.add_argument("--control-args", default="--no-pack-dense")
     p_q.add_argument("--candidate-args", default="--no-pack-dense")
-    p_q.add_argument("--strict-parity", action="store_true", default=True, help="Fail on any T=0 token divergence (default: True).")
+    p_q.add_argument("--strict-parity", action=argparse.BooleanOptionalAction, default=True, help="Fail on any T=0 token divergence (default: True; use --no-strict-parity to allow lossy check).")
     p_q.set_defaults(func=cmd_quality)
 
     # 4. topology
