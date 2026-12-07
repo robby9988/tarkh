@@ -253,6 +253,38 @@ inline void dot_q_k_nvfp4_4q(const float * __restrict q0,
                              float scale_with_tensor,
                              float out_scores[4]) noexcept {
     const int n_blk = head_dim / 16;
+#if defined(__aarch64__)
+    const int8x16_t lut = vld1q_s8(kFp4E2M1Lut2xI8);
+    const uint8x8_t mask_lo = vdup_n_u8(0x0Fu);
+    float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+    float32x4_t a2 = vdupq_n_f32(0), a3 = vdupq_n_f32(0);
+    for (int b = 0; b < n_blk; ++b) {
+        const float half_scale = 0.5f * fp8_e4m3_pos_to_fp32(k_blocks[b].scale_e4m3) * scale_with_tensor;
+        const float32x4_t vs = vdupq_n_f32(half_scale);
+        const uint8x8_t packed = vld1_u8(k_blocks[b].qs);
+        const uint8x8x2_t zipped = vzip_u8(vand_u8(packed, mask_lo), vshr_n_u8(packed, 4));
+        const int8x16_t v2x = vqtbl1q_s8(lut, vcombine_u8(zipped.val[0], zipped.val[1]));
+        const int16x8_t lo16 = vmovl_s8(vget_low_s8(v2x));
+        const int16x8_t hi16 = vmovl_s8(vget_high_s8(v2x));
+        const float32x4_t k0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+        const float32x4_t k1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+        const float32x4_t k2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+        const float32x4_t k3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+        const int off = b * 16;
+        auto acc_q = [&](const float * q, float32x4_t & acc) {
+            float32x4_t s = vmulq_f32(k0, vld1q_f32(q + off +  0));
+            s = vfmaq_f32(s, k1, vld1q_f32(q + off +  4));
+            s = vfmaq_f32(s, k2, vld1q_f32(q + off +  8));
+            s = vfmaq_f32(s, k3, vld1q_f32(q + off + 12));
+            acc = vfmaq_f32(acc, s, vs);
+        };
+        acc_q(q0, a0); acc_q(q1, a1); acc_q(q2, a2); acc_q(q3, a3);
+    }
+    out_scores[0] = vaddvq_f32(a0);
+    out_scores[1] = vaddvq_f32(a1);
+    out_scores[2] = vaddvq_f32(a2);
+    out_scores[3] = vaddvq_f32(a3);
+#else
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     for (int b = 0; b < n_blk; ++b) {
         const float eff_scale = fp8_e4m3_pos_to_fp32(k_blocks[b].scale_e4m3) * scale_with_tensor;
@@ -278,6 +310,7 @@ inline void dot_q_k_nvfp4_4q(const float * __restrict q0,
     out_scores[1] = s1;
     out_scores[2] = s2;
     out_scores[3] = s3;
+#endif
 }
 
 // ============================================================================
@@ -333,6 +366,34 @@ inline void axpy_v_nvfp4_4q(float * __restrict acc0,
                             float v_tensor_scale = 1.0f) noexcept {
     if (w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 0.0f) return;
     const int n_blk = head_dim / 16;
+#if defined(__aarch64__)
+    const int8x16_t lut = vld1q_s8(kFp4E2M1Lut2xI8);
+    const uint8x8_t mask_lo = vdup_n_u8(0x0Fu);
+    for (int b = 0; b < n_blk; ++b) {
+        const float half_eff = 0.5f * fp8_e4m3_pos_to_fp32(v_blocks[b].scale_e4m3) * v_tensor_scale;
+        const float32x4_t vw0 = vdupq_n_f32(w[0] * half_eff);
+        const float32x4_t vw1 = vdupq_n_f32(w[1] * half_eff);
+        const float32x4_t vw2 = vdupq_n_f32(w[2] * half_eff);
+        const float32x4_t vw3 = vdupq_n_f32(w[3] * half_eff);
+        const uint8x8_t packed = vld1_u8(v_blocks[b].qs);
+        const uint8x8x2_t zipped = vzip_u8(vand_u8(packed, mask_lo), vshr_n_u8(packed, 4));
+        const int8x16_t v2x = vqtbl1q_s8(lut, vcombine_u8(zipped.val[0], zipped.val[1]));
+        const int16x8_t lo16 = vmovl_s8(vget_low_s8(v2x));
+        const int16x8_t hi16 = vmovl_s8(vget_high_s8(v2x));
+        const float32x4_t v0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+        const float32x4_t v1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+        const float32x4_t v2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+        const float32x4_t v3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+        const int off = b * 16;
+        auto upd = [&](float * dst, float32x4_t vw) {
+            vst1q_f32(dst + off +  0, vfmaq_f32(vld1q_f32(dst + off +  0), v0, vw));
+            vst1q_f32(dst + off +  4, vfmaq_f32(vld1q_f32(dst + off +  4), v1, vw));
+            vst1q_f32(dst + off +  8, vfmaq_f32(vld1q_f32(dst + off +  8), v2, vw));
+            vst1q_f32(dst + off + 12, vfmaq_f32(vld1q_f32(dst + off + 12), v3, vw));
+        };
+        upd(acc0, vw0); upd(acc1, vw1); upd(acc2, vw2); upd(acc3, vw3);
+    }
+#else
     for (int b = 0; b < n_blk; ++b) {
         const float eff = fp8_e4m3_pos_to_fp32(v_blocks[b].scale_e4m3) * v_tensor_scale;
         const float w0 = w[0] * eff, w1 = w[1] * eff, w2 = w[2] * eff, w3 = w[3] * eff;
@@ -349,6 +410,7 @@ inline void axpy_v_nvfp4_4q(float * __restrict acc0,
             acc3[j0] += v0 * w3; acc3[j1] += v1 * w3;
         }
     }
+#endif
 }
 
 // ============================================================================
@@ -366,8 +428,10 @@ struct NvFp4KvCache {
         int32_t seq_len;
         float k_tensor_scale;
         float v_tensor_scale;
+        uint32_t reserved;
         uint64_t payload_fnv1a;
     };
+    static_assert(sizeof(SerialHeader) == 40, "SerialHeader must be 40 bytes with no implicit padding");
 
     int max_ctx = 0;
     int n_kv = 0;

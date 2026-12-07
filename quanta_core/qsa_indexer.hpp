@@ -212,7 +212,7 @@ public:
         }
     }
 
-    // Select active blocks for a 4Q/1K MQA group (n_q in [1, 4], q_group has stride head_dim).
+    // Select active blocks for a 4Q/1K MQA group (n_q in [1, 4], q_group has stride q_stride or head_dim).
     // - seq_len <= dense_threshold: zero-overhead passthrough (O(1), no scoring).
     // - seq_len > dense_threshold: Top-K blocks with mandatory Sink + Local retention.
     void select_blocks(int kv_head,
@@ -220,7 +220,8 @@ public:
                        const float * __restrict q_group,
                        int n_q,
                        QsaWorkspace & ws,
-                       QsaSelection & out) const {
+                       QsaSelection & out,
+                       int q_stride = 0) const {
         out.seq_len = seq_len;
         out.block_size = cfg_.block_size;
 
@@ -245,11 +246,12 @@ public:
         const int nq = std::clamp(n_q, 1, 4);
 
         // 1. Quantize the 1..4 query vectors once into workspace
+        const int qs = (q_stride > 0) ? q_stride : dim;
         ws.q_i8.resize(static_cast<size_t>(4) * dim);
         ws.q_scale.resize(4);
         for (int r = 0; r < nq; ++r) {
             ws.q_scale[r] = detail::quantize_vec_i8(
-                q_group + static_cast<size_t>(r) * dim,
+                q_group + static_cast<size_t>(r) * qs,
                 ws.q_i8.data() + static_cast<size_t>(r) * dim,
                 dim);
         }
@@ -259,8 +261,10 @@ public:
         const int8_t * q3 = ws.q_i8.data() + 3 * dim;
 
         // 2. Partition into Sink [0, sink_end), Middle [sink_end, local_start), Local [local_start, total_blocks)
-        const int sink_end = std::min(cfg_.sink_blocks, total_blocks);
-        const int local_start = std::max(sink_end, total_blocks - cfg_.local_blocks);
+        const int sink_budget = std::min(cfg_.sink_blocks, cfg_.top_k_blocks);
+        const int local_budget = std::min(cfg_.local_blocks, std::max(0, cfg_.top_k_blocks - sink_budget));
+        const int sink_end = std::min(sink_budget, total_blocks);
+        const int local_start = std::max(sink_end, total_blocks - local_budget);
         const int n_fixed = sink_end + (total_blocks - local_start);
         const int k_mid = std::max(0, cfg_.top_k_blocks - n_fixed);
         const int n_mid = std::max(0, local_start - sink_end);

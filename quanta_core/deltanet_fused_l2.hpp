@@ -391,32 +391,42 @@ inline void deltanet_head_range_fused_fp16(const DeltaNetConfig & cfg,
                                            const float * __restrict ssm_nw,
                                            float * __restrict y_b,
                                            bool write_back_state = true,
-                                           DeltaNetTrafficStats * stats = nullptr) noexcept {
+                                           DeltaNetTrafficStats * stats = nullptr,
+                                           size_t q_stride = 0,
+                                           size_t k_stride = 0,
+                                           size_t v_stride = 0,
+                                           size_t z_stride = 0) noexcept {
     const int dk = cfg.dk;
     const int nk = cfg.nk;
     const int nv = cfg.nv;
-    const int k_dim = nk * dk;
-    const int v_dim = nv * dk;
+    if (dk <= 0 || dk > DeltaNetConfig::kMaxDk || B <= 0 || h0 >= h1) return;
+    const size_t qs = (q_stride != 0) ? q_stride : static_cast<size_t>(nk) * dk;
+    const size_t ks = (k_stride != 0) ? k_stride : static_cast<size_t>(nk) * dk;
+    const size_t vs = (v_stride != 0) ? v_stride : static_cast<size_t>(nv) * dk;
+    const size_t zs = (z_stride != 0) ? z_stride : static_cast<size_t>(nv) * dk;
+    const size_t v_dim = static_cast<size_t>(nv) * dk;
     const size_t head_elems = static_cast<size_t>(dk) * dk;
     const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
 
-    if (B == 1) {
+    if (B == 1 || dk > 128) {
         for (int hv = h0; hv < h1; ++hv) {
             const int hk = hv % nk;
             uint16_t * S_head = S_layer_fp16 + static_cast<size_t>(hv) * head_elems;
-            deltanet_head_step_fp16(
-                dk, S_head,
-                q_b + hk * dk,
-                k_b + hk * dk,
-                v_b + hv * dk,
-                z_b ? (z_b + hv * dk) : nullptr,
-                ssm_nw,
-                beta_b[hv],
-                decay_b[hv],
-                scale,
-                cfg.rms_eps,
-                y_b + hv * dk,
-                write_back_state);
+            for (int t = 0; t < B; ++t) {
+                deltanet_head_step_fp16(
+                    dk, S_head,
+                    q_b + static_cast<size_t>(t) * qs + hk * dk,
+                    k_b + static_cast<size_t>(t) * ks + hk * dk,
+                    v_b + static_cast<size_t>(t) * vs + hv * dk,
+                    z_b ? (z_b + static_cast<size_t>(t) * zs + hv * dk) : nullptr,
+                    ssm_nw,
+                    beta_b[static_cast<size_t>(t) * nv + hv],
+                    decay_b[static_cast<size_t>(t) * nv + hv],
+                    scale,
+                    cfg.rms_eps,
+                    y_b + static_cast<size_t>(t) * v_dim + hv * dk,
+                    write_back_state);
+            }
         }
     } else {
         // Stack-allocated 64 KiB L1D tile (for dk <= 128) — ZERO heap allocation!
@@ -443,10 +453,10 @@ inline void deltanet_head_range_fused_fp16(const DeltaNetConfig & cfg,
             for (int t = 0; t < B; ++t) {
                 deltanet_head_step_f32_l1(
                     dk, S_l1,
-                    q_b + static_cast<size_t>(t) * k_dim + hk * dk,
-                    k_b + static_cast<size_t>(t) * k_dim + hk * dk,
-                    v_b + static_cast<size_t>(t) * v_dim + hv * dk,
-                    z_b ? (z_b + static_cast<size_t>(t) * v_dim + hv * dk) : nullptr,
+                    q_b + static_cast<size_t>(t) * qs + hk * dk,
+                    k_b + static_cast<size_t>(t) * ks + hk * dk,
+                    v_b + static_cast<size_t>(t) * vs + hv * dk,
+                    z_b ? (z_b + static_cast<size_t>(t) * zs + hv * dk) : nullptr,
                     ssm_nw,
                     beta_b[static_cast<size_t>(t) * nv + hv],
                     decay_b[static_cast<size_t>(t) * nv + hv],
@@ -497,9 +507,14 @@ inline void deltanet_layer_fused_fp16(const DeltaNetConfig & cfg,
                                       const float * __restrict ssm_nw,
                                       float * __restrict y_b,
                                       bool write_back_state = true,
-                                      DeltaNetTrafficStats * stats = nullptr) noexcept {
+                                      DeltaNetTrafficStats * stats = nullptr,
+                                      size_t q_stride = 0,
+                                      size_t k_stride = 0,
+                                      size_t v_stride = 0,
+                                      size_t z_stride = 0) noexcept {
     deltanet_head_range_fused_fp16(cfg, 0, cfg.nv, B, S_layer_fp16, q_b, k_b, v_b, z_b,
-                                   beta_b, decay_b, ssm_nw, y_b, write_back_state, stats);
+                                   beta_b, decay_b, ssm_nw, y_b, write_back_state, stats,
+                                   q_stride, k_stride, v_stride, z_stride);
 }
 
 } // namespace onchip

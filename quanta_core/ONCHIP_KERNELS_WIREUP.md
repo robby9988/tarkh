@@ -25,14 +25,20 @@ All symbols live inside `namespace qc::onchip` and introduce zero naming collisi
 2. Inside `pool_.parallel_steal(nv, 2, [&](int h0, int h1) { ... })`, replace the inner `deltanet_head_fused` loop with:
 
 ```cpp
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 qc::onchip::DeltaNetConfig dn_cfg{dk, nk, nv, cfg_.rms_eps};
 auto * s_u16 = reinterpret_cast<uint16_t *>(ssm_state_[l].data());
+// For B > 1 in run_deltanet_batch, pass qkvz_dim as all 4 token strides for zero-copy ba_.qkvz_b!
+const size_t stride = (B > 1) ? static_cast<size_t>(qkvz_dim) : 0u;
 qc::onchip::deltanet_head_range_fused_fp16(
     dn_cfg, h0, h1, B, s_u16,
     q_base, k_base, v_base, z_base,
     beta_tmp, decay_tmp, ssm_nw,
     y_out,
-    /*write_back_state=*/!spec_recording_);
+    /*write_back_state=*/!spec_recording_,
+    /*stats=*/nullptr,
+    stride, stride, stride, stride);
+#endif
 ```
 
 - When `B = 1`, each 32 KiB head state is loaded from FP16 **once** into L1D/registers with `prfm pldl1keep`/`pstl1keep` and stored **once**.
@@ -62,7 +68,8 @@ qc::onchip::deltanet_head_range_fused_fp16(
   ```cpp
   thread_local qc::onchip::QsaWorkspace qsa_ws;
   thread_local qc::onchip::QsaSelection qsa_sel;
-  qsa_indexers_[kv_idx].select_blocks(hk, seq_len, q_grp_4x, 4, qsa_ws, qsa_sel);
+  // Pass q_stride = 2 * dh to read directly from interleaved attn_q_full_ [q|gate] with zero copy:
+  qsa_indexers_[kv_idx].select_blocks(hk, seq_len, attn_q_full_.data() + hbase * (2 * dh), 4, qsa_ws, qsa_sel, 2 * dh);
   if (qsa_sel.is_dense_passthrough) {
       // existing dense loop for t = 0..seq_len-1
   } else {

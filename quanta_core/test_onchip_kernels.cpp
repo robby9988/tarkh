@@ -271,6 +271,28 @@ void test_deltanet_fused_l2() {
             const bool state_untouched = (S_ro == S_init_fp16);
             check(state_untouched && ro_y_err < 1e-6f,
                   "DeltaNet B=8 speculative read-only mode (0 state mutation, exact y)");
+
+            // Verify interleaved qkvz_dim stride layout (exact match to qwen4exp.hpp ba_.qkvz_b)
+            const size_t qkvz_dim = static_cast<size_t>(2 * k_dim + 2 * v_dim);
+            std::vector<float> qkvz_b(static_cast<size_t>(B) * qkvz_dim, 0.0f);
+            for (int t = 0; t < B; ++t) {
+                float * dst = qkvz_b.data() + static_cast<size_t>(t) * qkvz_dim;
+                std::memcpy(dst, q_b.data() + static_cast<size_t>(t) * k_dim, static_cast<size_t>(k_dim) * sizeof(float));
+                std::memcpy(dst + k_dim, k_b.data() + static_cast<size_t>(t) * k_dim, static_cast<size_t>(k_dim) * sizeof(float));
+                std::memcpy(dst + 2 * k_dim, v_b.data() + static_cast<size_t>(t) * v_dim, static_cast<size_t>(v_dim) * sizeof(float));
+                std::memcpy(dst + 2 * k_dim + v_dim, z_b.data() + static_cast<size_t>(t) * v_dim, static_cast<size_t>(v_dim) * sizeof(float));
+            }
+            std::vector<uint16_t> S_strided = S_init_fp16;
+            std::vector<float> y_strided(static_cast<size_t>(B) * v_dim, 0.0f);
+            deltanet_layer_fused_fp16(cfg, B, S_strided.data(),
+                                      qkvz_b.data(), qkvz_b.data() + k_dim,
+                                      qkvz_b.data() + 2 * k_dim, qkvz_b.data() + 2 * k_dim + v_dim,
+                                      beta_b.data(), decay_b.data(), ssm_nw.data(), y_strided.data(),
+                                      true, nullptr, qkvz_dim, qkvz_dim, qkvz_dim, qkvz_dim);
+            float strided_err = 0.0f;
+            for (size_t i = 0; i < y_fused.size(); ++i) strided_err = std::max(strided_err, std::fabs(y_strided[i] - y_fused[i]));
+            check(strided_err < 1e-6f && S_strided == S_fused,
+                  "DeltaNet B=8 interleaved qkvz_dim stride parity (qwen4exp.hpp zero-copy)");
         }
 
         // Microbenchmark: Fused Single-Pass vs Separated Multi-Pass
@@ -526,6 +548,31 @@ void test_qsa_indexer() {
     check(recall >= 95.0, "QSA high-relevance needle block recall >= 95%");
     check(all_sink && all_local && strictly_sorted,
           "QSA preserves all 16 Sink + 64 Local blocks in strictly ascending order");
+
+    // 3. Verify token-by-token append_key + interleaved 2*head_dim q_stride (attn_q_full_ layout)
+    QsaBlockIndexer idx_tok(cfg);
+    std::vector<float> k_tok(cfg.head_dim, 0.0f);
+    for (int pos = 0; pos < 2560; ++pos) {
+        const int blk = pos / cfg.block_size;
+        if (blk == 200) {
+            std::memcpy(k_tok.data(), q_4x.data(), static_cast<size_t>(cfg.head_dim) * sizeof(float));
+            for (float & v : k_tok) v *= 3.0f;
+        } else {
+            for (int i = 0; i < cfg.head_dim; ++i) k_tok[i] = noise(rng) * 0.2f;
+        }
+        idx_tok.append_key(0, pos, k_tok.data());
+    }
+    std::vector<float> q_interleaved(4 * 2 * cfg.head_dim, -99.0f);
+    for (int r = 0; r < 4; ++r) {
+        std::memcpy(q_interleaved.data() + static_cast<size_t>(r) * 2 * cfg.head_dim,
+                    q_4x.data() + static_cast<size_t>(r) * cfg.head_dim,
+                    static_cast<size_t>(cfg.head_dim) * sizeof(float));
+    }
+    QsaSelection sel_tok;
+    idx_tok.select_blocks(0, 2560, q_interleaved.data(), 4, ws, sel_tok, 2 * cfg.head_dim);
+    const bool hit_200 = std::binary_search(sel_tok.selected_blocks.begin(), sel_tok.selected_blocks.end(), 200);
+    check(!sel_tok.is_dense_passthrough && hit_200,
+          "QSA append_key token ingestion + 2*head_dim q_stride (attn_q_full_ zero-copy)");
 }
 
 } // namespace
