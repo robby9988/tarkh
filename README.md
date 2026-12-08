@@ -26,15 +26,17 @@ Tarkh pairs a C++20 on-device LLM runtime (`quanta_core/`) with an offline-first
 |---|---|---|
 | [#1](https://github.com/robby9988/tarkh/pull/1) | SM8750 bandwidth model, ADB A/B/A harness, and MoE threshold sweep | Standalone evaluation tools for the 16 GB and 12 GB device tiers. |
 | [#2](https://github.com/robby9988/tarkh/pull/2) | DFlash2 ONNX export and QAIRT/Hexagon v79 toolchain | Standalone tooling. QNN runtime integration and device validation are pending. |
-| [#3](https://github.com/robby9988/tarkh/pull/3) | Adreno AHB/Vulkan streaming buffers, async fences, and capability probe | Standalone probe has a compile check. Qwen4 prefill scheduling is pending on a dedicated branch. |
+| [#3](https://github.com/robby9988/tarkh/pull/3), [#12](https://github.com/robby9988/tarkh/pull/12) | Adreno AHB/Vulkan streaming buffers, async fences, and capability probe | Qwen4 Q4_0 prefill uses the streaming pool with `--vk-stream-prefill`. `--vk-pool-mb MiB` sets its memory cap (256 MiB by default). Core CI builds the Android capability probe. |
 | [#4](https://github.com/robby9988/tarkh/pull/4) | ARM64 CPU and DFlash2 tuning, prefix slots, PLE cache, THP, and FP16 routing | Integrated into the runtime. THP and FP16 routing are opt-in. |
-| [#5](https://github.com/robby9988/tarkh/pull/5) | Phase-aware sampler, adaptive speculative depth, and loop control | Standalone tests pass. CLI and HTTP wiring is pending on a dedicated branch. |
-| [#6](https://github.com/robby9988/tarkh/pull/6) | DeltaNet L2 kernel, NVFP4 KV cache, and QSA indexer | Standalone tests pass. DeltaNet L2 and NVFP4 wiring is pending on a dedicated branch. |
-| [#7](https://github.com/robby9988/tarkh/pull/7) | 256E expert prefetch, SmallTide, and reasoning evaluation | Prefetch prototype has passing standalone tests. Qwen4 runtime wiring is pending on a dedicated branch. |
+| [#5](https://github.com/robby9988/tarkh/pull/5), [#9](https://github.com/robby9988/tarkh/pull/9) | Phase-aware sampler, adaptive speculative depth, and loop control | `--phase-sampler` enables Qwen4 CLI decode and non-greedy HTTP chat sampling. `--think-budget N` controls the thinking budget. |
+| [#6](https://github.com/robby9988/tarkh/pull/6), [#11](https://github.com/robby9988/tarkh/pull/11) | DeltaNet L2 kernel, NVFP4 KV cache, and QSA indexer | `--kv-nvfp4` selects NVFP4 KV over `--kv-k8v4`. `--deltanet-fused-l2` enables the fused path on ARM64 FP16 builds for `dk <= 128`. `--no-deltanet-fused-l2` selects the reference recurrence. Existing K8V4 `Q4SLOT01` and `Q4SLOT02` remain readable. `qsa_indexer.hpp` remains standalone so the runtime can adopt a single sparse indexer after comparison with Native QSA. |
+| [#7](https://github.com/robby9988/tarkh/pull/7), [#13](https://github.com/robby9988/tarkh/pull/13) | 256E expert prefetch, SmallTide, and reasoning evaluation | `--dump-expert-trace CSV` records Qwen4 expert routing on clean exit. `--proactive-moe-slab PATH` enables cold-expert loading, with `--proactive-moe-cache-mb`, `--proactive-moe-cpu`, and `--proactive-moe-skip-thresh` as tuning options. |
+
+The four Qwen4 integrations are opt-in and default off. The existing runtime paths pass the Host regression suite.
 
 ## Independent Branch On-Device Benchmarks (Re-benchmark Pending / 待真机重新实测)
 
-The merged optimizations and SM8750 / 16 GB work require fresh measurements of throughput, time to first token (TTFT), memory, and thermal decay. Record the engine commit, model file, run flags, OS build, and thermal conditions for each result.
+Performance, power consumption, and model quality all require fresh on-device measurements on the Ace 5 Pro and Galaxy S24 Ultra. Measure throughput, time to first token (TTFT), peak memory, swap, and thermal decay alongside power and quality. Record the engine commit, model file, run flags, OS build, and thermal conditions for each result.
 
 | Device tier | Qwen4 model | Prefill / decode throughput | TTFT | Peak memory / swap | Thermal decay |
 |---|---|---|---|---|---|
