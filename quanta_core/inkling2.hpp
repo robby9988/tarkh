@@ -164,6 +164,8 @@ struct EngineOptions {
     int proactive_moe_cache_mib = 256;
     int proactive_moe_cpu = -1;
     float proactive_moe_skip_thresh = -1.0f; // -1 keeps the ProactiveExpertEngine default.
+    bool vk_stream_prefill = false; // Qwen4Exp only
+    int vk_pool_mb = 256;           // Vulkan streaming pool capacity in MiB
 };
 
 struct ShortConvSnapshot {

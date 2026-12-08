@@ -469,7 +469,8 @@ public:
     using SsmElem = float;
 #endif
     Qwen4ExpEngine(const GgufFile & gguf, ThreadPool & pool, const EngineOptions & opts)
-        : gguf_(gguf), pool_(pool), opts_(opts) {
+        : gguf_(gguf), pool_(pool), opts_(opts),
+          vk_stream_min_b_(opts.vk_stream_prefill ? adreno_cfg::adreno_prefill_min_b_from_runtime() : 0) {
         load_config();
         load_tensors();
         init_buffers();
@@ -536,7 +537,7 @@ public:
         }
     }
 
-    bool adreno_active() const { return adreno_uma_count_ > 0; }
+    bool adreno_active() const { return adreno_uma_count_ > 0 || (opts_.vk_stream_prefill && vk_.stream_ready()); }
     bool prepacked_q4() const { return prepacked_q4_active_; }
     int packed_q4_count() const { return static_cast<int>(packed_q4_.size()); }
     bool embd_cache_enabled() const { return embd_cache_.enabled(); }
@@ -2125,6 +2126,9 @@ private:
     std::unordered_map<const TensorInfo *, PackedQ4Slot> packed_q4_;
     int adreno_uma_count_ = 0;
     bool prepacked_q4_active_ = false;
+    const int vk_stream_min_b_;
+    bool vk_stream_init_attempted_ = false;
+    bool vk_stream_fallback_logged_ = false;
 
     inline const PackedQ4Slot * find_packed_q4(const TensorInfo * t) const {
         if (!t || packed_q4_.empty()) return nullptr;
@@ -2137,7 +2141,8 @@ private:
     // - Default (pack_dense=true): fast memcpy of ALREADY-packed tiles into RssAnon + drop_tensor_page_cache()
     //   (~0.1s vs 2.5s online packing, moving 949 MiB OUT of Android's capped ~3.15 GiB Active(file) cache!).
     void attach_prepacked_q4_weights() {
-        if (opts_.pack_dense && opts_.use_adreno_prefill) {
+        const bool use_uma = opts_.pack_dense && opts_.use_adreno_prefill && !opts_.vk_stream_prefill;
+        if (use_uma) {
             vk_.init();
         }
         for (const auto & [name, t] : gguf_.tensors()) {
@@ -2148,11 +2153,11 @@ private:
             // Wave 10: Pre-packed Q4PACK4R tensors are already in exact TileQ4_0_4r layout in mmap!
             // Always attach zero-copy unless Adreno Vulkan UMA explicitly requires a VkBuffer copy
             // (cuts load time 0.98s->0.18s, RssAnon 1.12 GiB->148 MiB, and boosts S24 Ultra to 31.74 tok/s!).
-            if (!opts_.pack_dense || !opts_.use_adreno_prefill) {
+            if (!use_uma) {
                 slot.packed.attach_external(const_cast<uint8_t *>(t.data), rows, cols, 32);
             } else {
                 const size_t bytes = PackedQ4_0::required_bytes(rows, cols, 32);
-                const bool try_vk = opts_.use_adreno_prefill && vk_.unified_uma() &&
+                const bool try_vk = vk_.unified_uma() &&
                                     ((rows & 3) == 0) && (static_cast<size_t>(rows) * cols >= 2048u * 512u);
                 if (try_vk && vk_.alloc_uma(bytes, slot.vk_uma, /*prefer_cached=*/true) && slot.vk_uma.mapped) {
                     slot.packed.attach_external(slot.vk_uma.mapped, rows, cols, 32);
@@ -2413,7 +2418,7 @@ private:
         if (opts_.pack_lm_head) add(output_, false); // CPU PackedQ4_0 (avoids huge 272 MiB single VkBuffer)
         if (list.empty()) return;
 
-        if (opts_.use_adreno_prefill) vk_.init();
+        if (opts_.use_adreno_prefill && !opts_.vk_stream_prefill) vk_.init();
         packed_q4_.reserve(list.size() * 2);
         begin_cpu_inference(pool_);
         for (const auto & item : list) pack_one_q4(item.first, item.second);
@@ -3107,23 +3112,67 @@ private:
         }
     }
 
+    void log_vk_stream_fallback(const TensorInfo & w, const char * reason) {
+        if (vk_stream_fallback_logged_) return;
+        vk_stream_fallback_logged_ = true;
+        std::fprintf(stderr, "Qwen4Exp: Vulkan streaming prefill falling back to CPU for %s: %s "
+                             "(weight=%zu bytes, --vk-pool-mb=%d MiB)\n",
+                     w.name.c_str(), reason, w.total_bytes(), opts_.vk_pool_mb);
+    }
+
+    int submit_batch_projection_vk(const TensorInfo & w, const PackedQ4Slot * packed, int B,
+                                   const float * X, int x_stride) {
+        const bool resident = packed && packed->vk_uma.buf;
+        if (resident) {
+            if (B < 8 || B > 64) return -1;
+        } else if (!opts_.vk_stream_prefill || spec_recording_ || B < vk_stream_min_b_ || B > AdrenoVk::kMaxBatch ||
+                   w.type != TensorType::Q4_0 || w.n_dims != 2) {
+            return -1;
+        }
+        if (w.ne[1] == 0 || (w.ne[1] & 3u) != 0 || w.ne[0] == 0 || (w.ne[0] & 31u) != 0) return -1;
+        if (!resident) {
+            const size_t pool_mb = adreno_cfg::vk_pool_mb_from_runtime(opts_.vk_pool_mb);
+            const size_t budget = pool_mb * 1024u * 1024u;
+            if (w.total_bytes() > budget) {
+                log_vk_stream_fallback(w, "weight exceeds the pool cap");
+                return -1;
+            }
+            if (!vk_stream_init_attempted_) {
+                vk_stream_init_attempted_ = true;
+                vk_.init(pool_mb);
+            }
+            if (!vk_.stream_ready()) return -1;
+        }
+        for (int t = 0; t < B; ++t) ba_.xf_ptrs[t] = X + static_cast<size_t>(t) * x_stride;
+        const auto m = static_cast<uint32_t>(w.ne[1]);
+        const auto k = static_cast<uint32_t>(w.ne[0]);
+        const auto xs = ba_.xf_ptrs.data();
+        if (resident) return vk_.gemm_packed_q4_buf_submit(packed->vk_uma, m, k, xs, B);
+        const int slot = packed
+            ? vk_.gemm_packed_q4_stream_submit(packed->packed.tiles, w.total_bytes(), m, k, xs, B)
+            : vk_.gemm_packed_q4_stream_submit(w, xs, B);
+        if (slot < 0) log_vk_stream_fallback(w, "pool capacity or Vulkan submission failure");
+        return slot;
+    }
+
+    bool wait_batch_projection_vk(int slot, const TensorInfo & w, int B, float * Y, int y_stride) {
+        for (int t = 0; t < B; ++t) ba_.vk_y_ptrs[t] = Y + static_cast<size_t>(t) * y_stride;
+        if (vk_.gemm_packed_q4_slot_wait(slot, static_cast<uint32_t>(w.ne[1]), B, ba_.vk_y_ptrs.data())) return true;
+        if (opts_.vk_stream_prefill) log_vk_stream_fallback(w, "Vulkan fence or readback failure");
+        return false;
+    }
+
     // Batched dense projection across B tokens (Zero-Malloc ba_ + Zero-Copy Adreno 750 Vulkan UMA -> PackedQ4_0 i8mm -> PreQ8_0_32!)
     void matvec_batch_parallel(const TensorInfo & w, int B, const float * X, int x_stride, float * Y, int y_stride, bool allow_vk = true) {
         if (B == 1) { matvec_parallel(w, X, Y); return; }
         const int k = static_cast<int>(w.ne[0]);
         const int m = static_cast<int>(w.ne[1]);
         const PackedQ4Slot * pslot = (w.type == TensorType::Q4_0) ? find_packed_q4(&w) : nullptr;
-        for (int t = 0; t < B; ++t) {
-            ba_.xf_ptrs[t] = X + static_cast<size_t>(t) * x_stride;
-            ba_.y_ptrs[t]  = Y + static_cast<size_t>(t) * y_stride;
+        if (allow_vk) {
+            const int slot = submit_batch_projection_vk(w, pslot, B, X, x_stride);
+            if (slot >= 0 && wait_batch_projection_vk(slot, w, B, Y, y_stride)) return;
         }
-        // Adreno 750 Zero-Copy Vulkan UMA fast path: 530.9 GF/s (2.07x faster than CPU NEON for B>=8!)
-        if (allow_vk && pslot && pslot->vk_uma.buf && B >= 8 && B <= 64 && (m & 3) == 0) {
-            if (vk_.gemm_packed_q4(pslot->vk_uma, static_cast<uint32_t>(m), static_cast<uint32_t>(k),
-                                   ba_.xf_ptrs.data(), B, ba_.y_ptrs.data())) {
-                return;
-            }
-        }
+        for (int t = 0; t < B; ++t) ba_.y_ptrs[t] = Y + static_cast<size_t>(t) * y_stride;
         batch_prepare_x(B, X, x_stride, k, w.type);
         const int grain = (m >= 256) ? 64 : 16;
         pool_.parallel_steal(m, grain, [&](int r0, int r1) {
@@ -3141,21 +3190,19 @@ private:
         const int m2 = static_cast<int>(w2.ne[1]);
         const PackedQ4Slot * ps1 = (w1.type == TensorType::Q4_0) ? find_packed_q4(&w1) : nullptr;
         const PackedQ4Slot * ps2 = (w2.type == TensorType::Q4_0) ? find_packed_q4(&w2) : nullptr;
-        // If Adreno Vulkan UMA handles w1 on B>=8, overlap w1 on GPU with w2 on CPU (allow_vk=false + separate vk_y_ptrs!)
-        if (allow_vk && ps1 && ps1->vk_uma.buf && B >= 8 && B <= 64 && (m1 & 3) == 0) {
-            for (int t = 0; t < B; ++t) {
-                ba_.xf_ptrs[t]   = X + static_cast<size_t>(t) * x_stride;
-                ba_.vk_y_ptrs[t] = Y1 + static_cast<size_t>(t) * y1_stride;
-            }
-            if (vk_.gemm_packed_q4_submit(ps1->vk_uma, static_cast<uint32_t>(m1), static_cast<uint32_t>(k),
-                                          ba_.xf_ptrs.data(), B)) {
+        // Overlap the first projection on Vulkan with the second on the CPU.
+        if (allow_vk) {
+            const int slot = submit_batch_projection_vk(w1, ps1, B, X, x_stride);
+            if (slot >= 0) {
                 matvec_batch_parallel(w2, B, X, x_stride, Y2, y2_stride, /*allow_vk=*/false);
-                vk_.gemm_packed_q4_wait(static_cast<uint32_t>(m1), B, ba_.vk_y_ptrs.data());
+                if (!wait_batch_projection_vk(slot, w1, B, Y1, y1_stride)) {
+                    matvec_batch_parallel(w1, B, X, x_stride, Y1, y1_stride, /*allow_vk=*/false);
+                }
                 return;
             }
         }
         if (w1.type != w2.type && w2.type != TensorType::F32) {
-            matvec_batch_parallel(w1, B, X, x_stride, Y1, y1_stride, allow_vk);
+            matvec_batch_parallel(w1, B, X, x_stride, Y1, y1_stride, /*allow_vk=*/false);
             matvec_batch_parallel(w2, B, X, x_stride, Y2, y2_stride, allow_vk);
             return;
         }
@@ -3181,21 +3228,16 @@ private:
         const PackedQ4Slot * psq = (wq.type == TensorType::Q4_0) ? find_packed_q4(&wq) : nullptr;
         const PackedQ4Slot * psk = (wk.type == TensorType::Q4_0) ? find_packed_q4(&wk) : nullptr;
         const PackedQ4Slot * psv = (wv.type == TensorType::Q4_0) ? find_packed_q4(&wv) : nullptr;
-        // Async Adreno 750 Vulkan overlap: run huge wq on GPU while 6 CPU cores compute wk + wv simultaneously!
-        if (psq && psq->vk_uma.buf && B >= 8 && B <= 64 && (mq & 3) == 0) {
-            for (int t = 0; t < B; ++t) {
-                ba_.xf_ptrs[t]   = X + static_cast<size_t>(t) * x_stride;
-                ba_.vk_y_ptrs[t] = Yq + static_cast<size_t>(t) * yq_stride;
+        const int slot = submit_batch_projection_vk(wq, psq, B, X, x_stride);
+        if (slot >= 0) {
+            matvec_batch_pair_fused(wk, wv, B, X, x_stride, Yk, yk_stride, Yv, yv_stride, /*allow_vk=*/false);
+            if (!wait_batch_projection_vk(slot, wq, B, Yq, yq_stride)) {
+                matvec_batch_parallel(wq, B, X, x_stride, Yq, yq_stride, /*allow_vk=*/false);
             }
-            if (vk_.gemm_packed_q4_submit(psq->vk_uma, static_cast<uint32_t>(mq), static_cast<uint32_t>(k),
-                                          ba_.xf_ptrs.data(), B)) {
-                matvec_batch_pair_fused(wk, wv, B, X, x_stride, Yk, yk_stride, Yv, yv_stride, /*allow_vk=*/false);
-                vk_.gemm_packed_q4_wait(static_cast<uint32_t>(mq), B, ba_.vk_y_ptrs.data());
-                return;
-            }
+            return;
         }
         if (wq.type != wk.type || wq.type != wv.type) {
-            matvec_batch_parallel(wq, B, X, x_stride, Yq, yq_stride);
+            matvec_batch_parallel(wq, B, X, x_stride, Yq, yq_stride, /*allow_vk=*/false);
             matvec_batch_parallel(wk, B, X, x_stride, Yk, yk_stride);
             matvec_batch_parallel(wv, B, X, x_stride, Yv, yv_stride);
             return;
@@ -5108,24 +5150,15 @@ private:
         const bool grouped = !proactive_moe_;
         if (grouped) std::memset(out_b, 0, static_cast<size_t>(B) * H * sizeof(float));
 
-        // 0. Async Adreno 750 Vulkan Co-Execution: submit ffn_gate_shexp to GPU BEFORE the 6-core CPU MoE loop!
-        bool vk_sh_gate_inflight = false;
+        // 0. Overlap the shared expert's gate projection with the routed experts on the CPU.
         const bool has_shexp = (ly.ffn_gate_shexp && ly.ffn_up_shexp && ly.ffn_down_shexp);
         const int SI = cfg_.n_ff_shexp;
         float * sg_b = ba_.sg_b.data();
         float * su_b = ba_.su_b.data();
         float * so_b = ba_.so_b.data();
-        if (grouped && has_shexp && B >= 8 && B <= 64 && (SI & 3) == 0 && ly.ffn_gate_shexp->type == TensorType::Q4_0) {
-            const PackedQ4Slot * psg = find_packed_q4(ly.ffn_gate_shexp);
-            if (psg && psg->vk_uma.buf) {
-                for (int t = 0; t < B; ++t) {
-                    ba_.xf_ptrs[t]   = cur_b + static_cast<size_t>(t) * H;
-                    ba_.vk_y_ptrs[t] = sg_b  + static_cast<size_t>(t) * SI;
-                }
-                vk_sh_gate_inflight = vk_.gemm_packed_q4_submit(psg->vk_uma, static_cast<uint32_t>(SI),
-                                                                static_cast<uint32_t>(H), ba_.xf_ptrs.data(), B);
-            }
-        }
+        const int vk_sh_slot = grouped && has_shexp && (adreno_uma_count_ > 0 || opts_.vk_stream_prefill)
+            ? submit_batch_projection_vk(*ly.ffn_gate_shexp, find_packed_q4(ly.ffn_gate_shexp), B, cur_b, H)
+            : -1;
 
         // 1. Pre-quantize ALL B token inputs + Parallel F32 Router (all 6 cores!) + Root-Protected MoE-Spec!
         const bool had_gu = !ly.had_in_signs.empty();
@@ -5448,11 +5481,11 @@ private:
 
         // 3. Batched Shared Expert across all B tokens (fused Quantize-Once + Async Adreno overlap!)
         if (has_shexp) {
-            if (vk_sh_gate_inflight) {
-                vk_.gemm_packed_q4_wait(static_cast<uint32_t>(SI), B, ba_.vk_y_ptrs.data());
+            if (vk_sh_slot >= 0 && wait_batch_projection_vk(vk_sh_slot, *ly.ffn_gate_shexp, B, sg_b, SI)) {
                 matvec_batch_parallel(*ly.ffn_up_shexp, B, cur_b, H, su_b, SI);
             } else {
-                matvec_batch_pair_fused(*ly.ffn_gate_shexp, *ly.ffn_up_shexp, B, cur_b, H, sg_b, SI, su_b, SI);
+                matvec_batch_pair_fused(*ly.ffn_gate_shexp, *ly.ffn_up_shexp, B, cur_b, H, sg_b, SI, su_b, SI,
+                                        /*allow_vk=*/false);
             }
             const int n_sh = B * SI;
 #if defined(__aarch64__)

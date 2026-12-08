@@ -21,11 +21,14 @@ static bool near(float a, float b, float tol = 1e-3f) {
 }
 
 
+enum class FixtureQ4 { None, RowMajor, Prepacked, PoolExhausted, Oversized };
+
 // The Q2 fixture routes to experts 0..4. Some cold IDs are interleaved with hot IDs.
 static constexpr uint8_t qwen4_cold_masks[] = {0x22, 0x0c};
 
 // Minimal synthetic GGUF v3 writer for testing Qwen4ExpEngine (DeltaNet + FullAttn + PLE + MoE + Slot Cache)
-static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe = false, bool compact = false) {
+static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4 = FixtureQ4::None,
+                                         bool q2_moe = false, bool compact = false) {
     struct KvEntry {
         std::string key;
         uint32_t vtype;
@@ -45,7 +48,8 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe 
     };
 
     constexpr int L = 2; // layer 0: DeltaNet recurrent, layer 1: FullAttn + PLE
-    constexpr int H = 64, NH = 4, NKV = 2, HD = 32, NROT = 16;
+    constexpr int H = 64, NKV = 2, HD = 32, NROT = 16;
+    const int NH = q4 == FixtureQ4::Oversized ? 512 : (q4 == FixtureQ4::PoolExhausted ? 256 : 4);
     constexpr int MI = 64, SI = 64, HC = 2, LR = 32;
     const int E = q2_moe ? 6 : 4, K = q2_moe ? 5 : 2;
     constexpr int DK = 32, NG = 2, NV = 4, CK = 4, V = 64;
@@ -122,6 +126,7 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe 
     std::mt19937 g_rng(12345);
     std::uniform_real_distribution<float> g_dist(-0.08f, 0.08f);
     std::vector<TensorEntry> tensors;
+    uint32_t n_prepacked = 0;
     auto add_f32_t = [&](const std::string & name, std::vector<uint64_t> dims, float scale = 1.0f, float bias = 0.0f) {
         size_t n = 1;
         for (auto d : dims) n *= static_cast<size_t>(d);
@@ -132,6 +137,25 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe 
         te.bytes.resize(n * sizeof(float));
         float * p = reinterpret_cast<float *>(te.bytes.data());
         for (size_t i = 0; i < n; ++i) p[i] = g_dist(g_rng) * scale + bias;
+        tensors.push_back(std::move(te));
+    };
+    auto add_q4_t = [&](const std::string & name, int cols, int rows) {
+        TensorEntry te{name, {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows)},
+                       static_cast<uint32_t>(qc::TensorType::Q4_0), {}};
+        const size_t row_bytes = static_cast<size_t>(cols / 32) * sizeof(qc::BlockQ4_0);
+        te.bytes.resize(rows * row_bytes);
+        std::vector<float> row(cols);
+        for (int r = 0; r < rows; ++r) {
+            for (float & x : row) x = g_dist(g_rng);
+            qc::quantize_q4_0(row.data(), reinterpret_cast<qc::BlockQ4_0 *>(te.bytes.data() + r * row_bytes), cols);
+        }
+        if (q4 == FixtureQ4::Prepacked) {
+            std::vector<qc::TileQ4_0_4r> tmp;
+            for (int r = 0; r < rows; r += 4) {
+                qc::PackedQ4_0::pack_4rows_inplace(te.bytes.data() + r * row_bytes, cols, tmp);
+            }
+            ++n_prepacked;
+        }
         tensors.push_back(std::move(te));
     };
 
@@ -189,10 +213,15 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe 
             add_f32_t(p + "ssm_norm.weight", {DK}, 0.1f, 1.0f);
             add_f32_t(p + "ssm_out.weight", {V_DIM, H}, 0.5f);
         } else {
-            add_f32_t(p + "attn_q.weight", {H, NH * HD * 2}, 0.5f);
+            if (q4 == FixtureQ4::None) add_f32_t(p + "attn_q.weight", {H, static_cast<uint64_t>(NH * HD * 2)}, 0.5f);
+            else add_q4_t(p + "attn_q.weight", H, NH * HD * 2);
             add_f32_t(p + "attn_k.weight", {H, NKV * HD}, 0.5f);
             add_f32_t(p + "attn_v.weight", {H, NKV * HD}, 0.5f);
-            add_f32_t(p + "attn_output.weight", {NH * HD, H}, 0.5f);
+            if (q4 == FixtureQ4::Prepacked || q4 == FixtureQ4::RowMajor) {
+                add_q4_t(p + "attn_output.weight", NH * HD, H);
+            } else {
+                add_f32_t(p + "attn_output.weight", {static_cast<uint64_t>(NH * HD), H}, 0.5f);
+            }
             add_f32_t(p + "attn_q_norm.weight", {HD}, 0.1f, 1.0f);
             add_f32_t(p + "attn_k_norm.weight", {HD}, 0.1f, 1.0f);
 
@@ -281,14 +310,19 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe 
         size_t pad = ((te.bytes.size() + 31ull) & ~31ull) - te.bytes.size();
         for (size_t i = 0; i < pad; ++i) std::fputc(0, fp);
     }
+    if (n_prepacked > 0) {
+        const qc::GgufFile::PrepackFooter footer{{'Q', '4', 'P', 'A', 'C', 'K', '4', 'R'}, 1, n_prepacked,
+                                                static_cast<uint64_t>(std::ftell(fp)), 0x51345041434B3452ull};
+        std::fwrite(&footer, sizeof(footer), 1, fp);
+    }
     std::fclose(fp);
 }
 
 static void write_qwen4_proactive_fixture(const std::string & dir) {
     constexpr size_t page = 4096;
     const std::string full_path = dir + "/full.gguf";
-    write_synthetic_qwen4exp_gguf(full_path, true);
-    write_synthetic_qwen4exp_gguf(dir + "/hot.gguf", true, true);
+    write_synthetic_qwen4exp_gguf(full_path, FixtureQ4::None, true);
+    write_synthetic_qwen4exp_gguf(dir + "/hot.gguf", FixtureQ4::None, true, true);
     qc::GgufFile full;
     full.open(full_path);
     std::ofstream slab(dir + "/cold.slab", std::ios::binary);
@@ -386,6 +420,132 @@ static void test_qwen4_expert_trace_and_proactive_moe() {
     ::rmdir(tmp);
 }
 
+static bool test_vk_stream_gemm() {
+    qc::AdrenoVk vk;
+    if (!vk.init(1)) {
+        std::puts("[test] Vulkan streaming GEMM skipped (Vulkan unavailable)");
+        return false;
+    }
+    constexpr size_t MiB = 1024 * 1024;
+    assert(vk.stream_ready() && vk.pool_budget_bytes() == MiB);
+    constexpr int B = 19, M = 260, K = 96;
+    std::mt19937 rng(1830);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    qc::BlockQ4_0 weights[M][K / 32];
+    for (auto & blocks : weights) {
+        float row[K];
+        for (float & x : row) x = dist(rng);
+        qc::quantize_q4_0(row, blocks, K);
+    }
+    const qc::TensorInfo w{"fixture", 2, {K, M, 1, 1}, qc::TensorType::Q4_0, 0,
+                          reinterpret_cast<const uint8_t *>(weights)};
+    qc::PackedQ4_0 packed;
+    packed.allocate(M, K);
+    for (int r = 0; r < M; r += 4) packed.pack_row_group(w, r);
+
+    float x[B][K], y_raw[B][M] = {}, y_packed[B][M] = {};
+    const float * xs[B];
+    float * raw[B], * tiles[B];
+    for (int b = 0; b < B; ++b) {
+        for (float & v : x[b]) v = dist(rng);
+        xs[b] = x[b];
+        raw[b] = y_raw[b];
+        tiles[b] = y_packed[b];
+    }
+    const int s0 = vk.gemm_packed_q4_stream_submit(w, xs, B);
+    const int s1 = vk.gemm_packed_q4_stream_submit(packed.tiles, sizeof(weights), M, K, xs, B);
+    assert(s0 >= 0 && s1 >= 0 && s0 != s1);
+    assert(vk.gemm_packed_q4_slot_wait(s1, M, B, tiles));
+    assert(vk.gemm_packed_q4_slot_wait(s0, M, B, raw));
+
+    float max_abs = 0.0f;
+    for (int r = 0; r < M; ++r) {
+        float dequant[K];
+        qc::dequant_row_raw(w.type, reinterpret_cast<const uint8_t *>(weights[r]), K, dequant);
+        for (int b = 0; b < B; ++b) {
+            float ref = 0.0f;
+            for (int k = 0; k < K; ++k) ref += dequant[k] * x[b][k];
+            assert(near(raw[b][r], ref, 1e-5f));
+            assert(near(tiles[b][r], ref, 1e-5f));
+            max_abs = std::max(max_abs, std::fabs(raw[b][r] - ref));
+        }
+    }
+    const size_t allocated = vk.pool_allocated_bytes();
+    assert(allocated <= MiB);
+    assert(vk.gemm_packed_q4_stream_submit(packed.tiles, sizeof(weights) - 1, M, K, xs, B) == -1);
+    // W fits in 1 MiB, but the selected slot's Y and the other slot's buffers do not.
+    constexpr int M_large = 4096, K_large = 384;
+    const std::vector<qc::TileQ4_0_4r> large_tiles((M_large / 4) * (K_large / 32));
+    float large_inputs[B][K_large] = {};
+    const float * large_xs[B];
+    for (int b = 0; b < B; ++b) large_xs[b] = large_inputs[b];
+    const size_t large_bytes = large_tiles.size() * sizeof(large_tiles[0]);
+    assert(large_bytes < MiB && large_bytes + B * M_large * sizeof(float) > MiB);
+    assert(vk.gemm_packed_q4_stream_submit(large_tiles.data(), large_bytes, M_large, K_large, large_xs, B) == -1);
+    assert(vk.pool_allocated_bytes() == allocated);
+    std::printf("[test] Vulkan streaming GEMM vs scalar FP32: max abs %.3g, two fence slots\n", max_abs);
+    return true;
+}
+
+static void test_qwen4_vk_stream_prefill() {
+    qc::EngineOptions cpu_opts;
+    assert(!cpu_opts.vk_stream_prefill && cpu_opts.vk_pool_mb == 256);
+    cpu_opts.pack_dense = false;
+    const bool has_vk = test_vk_stream_gemm();
+    char path[] = "/tmp/qc_test_vk_prefill.XXXXXX";
+    const int fd = ::mkstemp(path);
+    assert(fd >= 0);
+    ::close(fd);
+
+    constexpr int B = 19;
+    int32_t tokens[B];
+    for (int i = 0; i < B; ++i) tokens[i] = i + 4;
+    qc::ThreadPool pool(2);
+    for (FixtureQ4 layout : {FixtureQ4::RowMajor, FixtureQ4::Prepacked, FixtureQ4::PoolExhausted, FixtureQ4::Oversized}) {
+        write_synthetic_qwen4exp_gguf(path, layout);
+        qc::GgufFile gguf;
+        gguf.open(path);
+        const bool oversized = layout == FixtureQ4::Oversized;
+        assert((gguf.require("blk.1.attn_q.weight").total_bytes() > 1024 * 1024) == oversized);
+        auto opts = cpu_opts;
+        opts.vk_stream_prefill = true;
+        opts.vk_pool_mb = 1;
+        qc::Qwen4ExpEngine cpu(gguf, pool, cpu_opts);
+        qc::Qwen4ExpEngine stream(gguf, pool, opts);
+        assert(stream.prepacked_q4() == (layout == FixtureQ4::Prepacked));
+        assert(stream.packed_q4_count() == (stream.prepacked_q4() ? 2 : 0));
+        assert(!stream.adreno_active());
+        cpu.step_batch(tokens, 2, 0);
+        stream.step_batch(tokens, 2, 0);
+        assert(!stream.adreno_active() && stream.batch_logits() == cpu.batch_logits());
+        cpu.reset_state();
+        stream.reset_state();
+        cpu.step_batch(tokens, B, 0);
+        stream.step_batch(tokens, B, 0);
+        assert(!cpu.adreno_active());
+        if (!has_vk || oversized || layout == FixtureQ4::PoolExhausted) {
+            assert(stream.batch_logits() == cpu.batch_logits());
+            assert(stream.adreno_active() == (has_vk && layout == FixtureQ4::PoolExhausted));
+        } else {
+            assert(stream.adreno_active());
+            float max_abs = 0.0f;
+            for (int b = 0; b < B; ++b) {
+                for (int v = 0; v < cpu.config().n_vocab; ++v) {
+                    const float ref = cpu.batch_logits()[b][v];
+                    const float got = stream.batch_logits()[b][v];
+                    assert(near(got, ref, 5e-3f));
+                    max_abs = std::max(max_abs, std::fabs(got - ref));
+                }
+            }
+            assert(max_abs > 0.0f); // The shader uses FP32 activations instead of CPU Q8_0.
+            std::printf("[test] Qwen4 %s Q4_0 mmap prefill: max logit abs %.3g\n",
+                        stream.prepacked_q4() ? "prepacked" : "row-major", max_abs);
+        }
+    }
+    ::unlink(path);
+    std::puts("[test] Qwen4 Vulkan opt-in, small-batch CPU parity and weight/scratch budget fallbacks passed");
+}
+
 int main(int argc, char ** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-fixture") == 0) {
         write_synthetic_qwen4exp_gguf(argv[2]);
@@ -395,7 +555,12 @@ int main(int argc, char ** argv) {
         write_qwen4_proactive_fixture(argv[2]);
         return 0;
     }
+    if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-stream-fixture") == 0) {
+        write_synthetic_qwen4exp_gguf(argv[2], FixtureQ4::Oversized);
+        return 0;
+    }
     test_qwen4_expert_trace_and_proactive_moe();
+    test_qwen4_vk_stream_prefill();
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
 

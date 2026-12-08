@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <initializer_list>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -95,13 +97,12 @@ inline int parse_cli_or_env_int(const char * flag, const char * env_name, int de
     return default_val;
 }
 
+inline constexpr int kMaxVkPoolMb = sizeof(size_t) > 4 ? 4096 : 4095;
+
 inline size_t vk_pool_mb_from_runtime(size_t explicit_mb = 0) {
-    int mb = (explicit_mb > 0)
-                 ? static_cast<int>(explicit_mb)
-                 : parse_cli_or_env_int("--vk-pool-mb", "QC_VK_POOL_MB", 256);
-    if (mb < 32) mb = 32;
-    if (mb > 4096) mb = 4096;
-    return static_cast<size_t>(mb);
+    if (explicit_mb > 0) return std::min<size_t>(explicit_mb, kMaxVkPoolMb);
+    const int mb = parse_cli_or_env_int("--vk-pool-mb", "QC_VK_POOL_MB", 256);
+    return static_cast<size_t>(std::clamp(mb, 32, kMaxVkPoolMb));
 }
 
 inline int adreno_prefill_min_b_from_runtime() {
@@ -120,8 +121,8 @@ inline int adreno_decode_min_b_from_runtime() {
 
 #if QC_HAS_VULKAN
 
-// Zero-bloat Vulkan 1.1+ Compute Backend for Qualcomm Adreno 830 / 750 (dlopen("libvulkan.so")).
-// Four-tier memory strategy under strict --vk-pool-mb cap:
+// Vulkan 1.1+ compute backend for Adreno 830 / 750, loaded dynamically.
+// Path 1B and Path 2 share the --vk-pool-mb streaming budget:
 //   Path 1A: VK_EXT_external_memory_host (only enabled after real PROT_READ file mmap probe succeeds)
 //   Path 1B: Android AHardwareBuffer (AHARDWAREBUFFER_FORMAT_BLOB + GPU_DATA_BUFFER) double-buffered streaming pool
 //   Path 2:  Generic HOST_VISIBLE | HOST_COHERENT double-buffered streaming pool
@@ -144,6 +145,7 @@ public:
         VkDeviceMemory mem = VK_NULL_HANDLE;
         void * mapped = nullptr;
         size_t size = 0;
+        VkDeviceSize allocation_size = 0;
         bool non_coherent = false;
         bool is_ahb = false;
         bool is_host_import = false;
@@ -256,16 +258,16 @@ public:
         return true;
     }
 
-    void flush_uma(const Buf & b) {
-        if (!ready_ || !b.mem || !b.non_coherent || b.is_ahb || b.is_host_import || !vkFlushMappedMemoryRanges_) return;
+    bool flush_uma(const Buf & b) {
+        if (!ready_ || !b.mem || !b.non_coherent || b.is_ahb || b.is_host_import) return true;
         VkMappedMemoryRange mr { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, VK_WHOLE_SIZE };
-        vkFlushMappedMemoryRanges_(dev_, 1, &mr);
+        return vkFlushMappedMemoryRanges_(dev_, 1, &mr) == VK_SUCCESS;
     }
 
-    void invalidate_uma(const Buf & b) {
-        if (!ready_ || !b.mem || !b.non_coherent || b.is_ahb || b.is_host_import || !vkInvalidateMappedMemoryRanges_) return;
+    bool invalidate_uma(const Buf & b) {
+        if (!ready_ || !b.mem || !b.non_coherent || b.is_ahb || b.is_host_import) return true;
         VkMappedMemoryRange mr { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, VK_WHOLE_SIZE };
-        vkInvalidateMappedMemoryRanges_(dev_, 1, &mr);
+        return vkInvalidateMappedMemoryRanges_(dev_, 1, &mr) == VK_SUCCESS;
     }
 
     void free_uma(Buf & b) { if (ready_) free_buf(b); }
@@ -274,20 +276,21 @@ public:
     // Returns slot index [0..kStreamSlots-1], or -1 on failure.
     int gemm_packed_q4_buf_submit(const Buf & w_uma, uint32_t M, uint32_t K,
                                   const float * const * xs, int B) {
-        if (!ready_ || !w_uma.buf || B <= 0 || B > kMaxBatch || M == 0 || (M & 3u) != 0 || (K & 31u) != 0) {
+        if (!stream_ready() || !w_uma.buf || w_uma.size > max_storage_range_ ||
+            VkDeviceSize(M) * (K / 32) * sizeof(BlockQ4_0) > w_uma.size ||
+            B <= 0 || B > kMaxBatch || M == 0 || (M & 3u) != 0 || K == 0 || (K & 31u) != 0) {
             return -1;
         }
         const int s = acquire_slot();
         if (s < 0) return -1;
         StreamSlot & slot = slots_[s];
 
-        const size_t x_need = size_t(B) * K * sizeof(float);
-        const size_t y_need = size_t(B) * M * sizeof(float);
+        const VkDeviceSize x_need = VkDeviceSize(B) * K * sizeof(float);
+        const VkDeviceSize y_need = VkDeviceSize(B) * M * sizeof(float);
         if (!ensure_slot_xy(slot, x_need, y_need)) return -1;
         if (!upload_x(slot.x_buf, xs, B, K)) return -1;
 
-        submit_slot(slot, w_uma.buf, M, K, B);
-        return s;
+        return submit_slot(slot, w_uma.buf, M, K, B) ? s : -1;
     }
 
     // Asynchronous double-buffered streaming submit for --no-pack-dense weights.
@@ -295,51 +298,33 @@ public:
     // under strict --vk-pool-mb cap. Returns slot index [0..kStreamSlots-1], or -1 on failure.
     int gemm_packed_q4_stream_submit(const void * w_tiles, size_t w_bytes, uint32_t M, uint32_t K,
                                      const float * const * xs, int B) {
-        if (!ready_ || !stream_pool_ready_ || !w_tiles || w_bytes == 0 ||
-            B <= 0 || B > kMaxBatch || M == 0 || (M & 3u) != 0 || (K & 31u) != 0) {
-            return -1;
-        }
-        const int s = acquire_slot();
-        if (s < 0) return -1;
-        StreamSlot & slot = slots_[s];
+        return stream_submit(w_tiles, w_bytes, M, K, xs, B, nullptr);
+    }
 
-        const size_t x_need = size_t(B) * K * sizeof(float);
-        const size_t y_need = size_t(B) * M * sizeof(float);
-        if (!ensure_slot_w(slot, w_bytes)) return -1;
-        if (!ensure_slot_xy(slot, x_need, y_need)) return -1;
-
-        // Skip memcpy if the exact same weight tensor is already resident in this slot
-        if (slot.cached_w_ptr != w_tiles || slot.cached_w_bytes != w_bytes) {
-            if (!upload_bytes(slot.w_buf, w_tiles, w_bytes)) return -1;
-            slot.cached_w_ptr = w_tiles;
-            slot.cached_w_bytes = w_bytes;
-        }
-        if (!upload_x(slot.x_buf, xs, B, K)) return -1;
-
-        submit_slot(slot, slot.w_buf.buf, M, K, B);
-        return s;
+    // Pack ordinary row-major GGUF weights directly into the same bounded slot.
+    int gemm_packed_q4_stream_submit(const TensorInfo & w, const float * const * xs, int B) {
+        if (w.type != TensorType::Q4_0 || w.n_dims != 2 ||
+            w.ne[0] > std::numeric_limits<int>::max() || w.ne[1] > std::numeric_limits<int>::max()) return -1;
+        const auto M = static_cast<uint32_t>(w.ne[1]);
+        const auto K = static_cast<uint32_t>(w.ne[0]);
+        return stream_submit(w.data, VkDeviceSize(M) * (K / 32) * sizeof(BlockQ4_0), M, K, xs, B, &w);
     }
 
     // Wait ONLY for the specific slot's VkFence (no vkQueueWaitIdle!) and copy back Y.
-    void gemm_packed_q4_slot_wait(int s, uint32_t M, int B, float * const * ys) {
-        if (!ready_ || s < 0 || s >= kStreamSlots) return;
+    bool gemm_packed_q4_slot_wait(int s, uint32_t M, int B, float * const * ys) {
+        if (!ready_ || s < 0 || s >= kStreamSlots) return false;
         StreamSlot & slot = slots_[s];
-        if (slot.in_flight) {
-            vkWaitForFences_(dev_, 1, &slot.fence, VK_TRUE, UINT64_MAX);
-            slot.in_flight = false;
-        }
-        if (ys && B > 0 && M > 0) {
-            download_y(slot.y_buf, ys, B, M);
-        }
+        if (!wait_slot(slot)) return false;
+        if (!ys || download_y(slot.y_buf, ys, B, M)) return true;
+        stream_pool_ready_ = false;
+        return false;
     }
 
     // Convenience synchronous streaming wrapper
     bool gemm_packed_q4_stream(const void * w_tiles, size_t w_bytes, uint32_t M, uint32_t K,
                                const float * const * xs, int B, float * const * ys) {
         const int s = gemm_packed_q4_stream_submit(w_tiles, w_bytes, M, K, xs, B);
-        if (s < 0) return false;
-        gemm_packed_q4_slot_wait(s, M, B, ys);
-        return true;
+        return s >= 0 && gemm_packed_q4_slot_wait(s, M, B, ys);
     }
 
     // Backwards-compatible async submit for pre-resident Buf (used by inkling2.hpp / calibrate.hpp)
@@ -361,9 +346,7 @@ public:
     bool gemm_packed_q4(const Buf & w_uma, uint32_t M, uint32_t K,
                         const float * const * xs, int B, float * const * ys) {
         const int s = gemm_packed_q4_buf_submit(w_uma, M, K, xs, B);
-        if (s < 0) return false;
-        gemm_packed_q4_slot_wait(s, M, B, ys);
-        return true;
+        return s >= 0 && gemm_packed_q4_slot_wait(s, M, B, ys);
     }
 
     bool init(size_t pool_mb = 0) {
@@ -427,9 +410,12 @@ public:
         }
         VkPhysicalDeviceProperties props {};
         vkGetPhysicalDeviceProperties_(phys_, &props);
+        if (props.apiVersion < VK_API_VERSION_1_1) return fail_to_cpu("Vulkan 1.1 compute required");
         dev_name_ = props.deviceName;
         api_ver_ = props.apiVersion;
         driver_ver_ = props.driverVersion;
+        max_storage_range_ = props.limits.maxStorageBufferRange;
+        max_group_count_x_ = props.limits.maxComputeWorkGroupCount[0];
         vkGetPhysicalDeviceMemoryProperties_(phys_, &mem_props_);
 
         // Enumerate device extensions
@@ -449,20 +435,11 @@ public:
         if (ext_host_ptr) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 
 #if QC_HAS_ANDROID_AHB
-        bool ext_ahb = false;
-        if (has_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
-            ext_ahb = true;
+        const bool ext_ahb = has_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
+                             has_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        if (ext_ahb) {
             enabled_exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
-            // Enable dependency extensions when exposed by the driver
-            static const char * kAhbDeps[] = {
-                VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
-                VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
-                VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
-                VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME
-            };
-            for (const char * dep : kAhbDeps) {
-                if (has_ext(dep)) enabled_exts.push_back(dep);
-            }
+            enabled_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
         }
 #endif
 
@@ -622,7 +599,7 @@ public:
 #if QC_HAS_ANDROID_AHB
         if (ext_ahb && vkGetAndroidHardwareBufferPropertiesANDROID_ && ahb_syms_ready_) {
             Buf test_ahb;
-            if (alloc_ahb_buf(64 * 1024, test_ahb)) {
+            if (alloc_ahb_buf(64 * 1024, test_ahb, pool_budget_bytes_)) {
                 free_buf(test_ahb);
                 use_ahb_pool_ = true;
             } else {
@@ -666,10 +643,11 @@ public:
         }
 
         ready_ = true;
-        std::printf("AdrenoVk: ready | %s | Vulkan %u.%u.%u (drv 0x%x) | sg=%u | %s | pool_cap=%zu MiB\n",
+        std::printf("AdrenoVk: ready | %s | Vulkan %u.%u.%u (drv 0x%x) | sg=%u | %s | stream_pool=%s | pool_cap=%zu MiB\n",
                     dev_name_.c_str(),
                     VK_VERSION_MAJOR(api_ver_), VK_VERSION_MINOR(api_ver_), VK_VERSION_PATCH(api_ver_),
                     driver_ver_, subgroup_size_, mem_path_name(mem_path_),
+                    mem_path_name(use_ahb_pool_ ? MemPath::AhbStreamPool : MemPath::CoherentStreamPool),
                     static_cast<size_t>(pool_budget_bytes_ / (1024ULL * 1024ULL)));
         return true;
     }
@@ -858,6 +836,7 @@ private:
         const void * cached_w_ptr = nullptr;
         size_t cached_w_bytes = 0;
         bool in_flight = false;
+        bool cached_w_row_major = false;
     };
 
     StreamSlot slots_[kStreamSlots] {};
@@ -878,6 +857,8 @@ private:
     uint32_t api_ver_ = 0;
     uint32_t driver_ver_ = 0;
     uint32_t qfam_ = 0;
+    uint32_t max_storage_range_ = 0;
+    uint32_t max_group_count_x_ = 0;
     VkInstance inst_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_ {};
@@ -968,8 +949,8 @@ private:
         ahb_syms_ready_ = (ahb_allocate_ && ahb_release_ && ahb_lock_ && ahb_unlock_);
     }
 
-    bool alloc_ahb_buf(size_t sz, Buf & out) {
-        if (!ahb_syms_ready_ || !vkGetAndroidHardwareBufferPropertiesANDROID_ || sz == 0) return false;
+    bool alloc_ahb_buf(size_t sz, Buf & out, VkDeviceSize budget) {
+        if (!ahb_syms_ready_ || !vkGetAndroidHardwareBufferPropertiesANDROID_ || sz == 0 || sz > budget) return false;
         if (sz > UINT32_MAX) return false;
 
         AHardwareBuffer_Desc desc {};
@@ -1010,15 +991,16 @@ private:
         }
         VkMemoryRequirements mr {};
         vkGetBufferMemoryRequirements_(dev_, out.buf, &mr);
-        if (mr.size > ahb_props.allocationSize) {
+        if (mr.size > ahb_props.allocationSize || ahb_props.allocationSize > budget) {
             vkDestroyBuffer_(dev_, out.buf, nullptr);
             ahb_release_(ahb);
             out = {};
             return false;
         }
 
-        uint32_t mt = find_mem_type(ahb_props.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mt == UINT32_MAX) mt = find_mem_type(ahb_props.memoryTypeBits, 0);
+        const uint32_t valid_bits = mr.memoryTypeBits & ahb_props.memoryTypeBits;
+        uint32_t mt = find_mem_type(valid_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) mt = find_mem_type(valid_bits, 0);
         if (mt == UINT32_MAX) {
             vkDestroyBuffer_(dev_, out.buf, nullptr);
             ahb_release_(ahb);
@@ -1048,8 +1030,8 @@ private:
             return false;
         }
         if (vkBindBufferMemory_(dev_, out.buf, out.mem, 0) != VK_SUCCESS) {
-            vkFreeMemory_(dev_, out.mem, nullptr);
             vkDestroyBuffer_(dev_, out.buf, nullptr);
+            vkFreeMemory_(dev_, out.mem, nullptr);
             ahb_release_(ahb);
             out = {};
             return false;
@@ -1057,11 +1039,34 @@ private:
 
         out.mapped = nullptr;
         out.size = sz;
+        out.allocation_size = ahb_props.allocationSize;
         out.non_coherent = false;
         out.is_ahb = true;
         out.is_host_import = false;
         out.ahb = ahb;
         return true;
+    }
+
+    void transfer_ahb_ownership(const StreamSlot & slot, VkBuffer w_buf, bool acquire) {
+        VkBufferMemoryBarrier barriers[3];
+        uint32_t count = 0;
+        auto add = [&](const Buf & buf, VkAccessFlags access) {
+            if (!buf.is_ahb) return;
+            barriers[count++] = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+                                  acquire ? 0u : access, acquire ? access : 0u,
+                                  acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : qfam_,
+                                  acquire ? qfam_ : VK_QUEUE_FAMILY_FOREIGN_EXT,
+                                  buf.buf, 0, VK_WHOLE_SIZE };
+        };
+        if (slot.w_buf.buf == w_buf) add(slot.w_buf, VK_ACCESS_SHADER_READ_BIT);
+        add(slot.x_buf, VK_ACCESS_SHADER_READ_BIT);
+        add(slot.y_buf, VK_ACCESS_SHADER_WRITE_BIT);
+        if (count > 0) {
+            vkCmdPipelineBarrier_(slot.cmd,
+                                  acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  acquire ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  0, 0, nullptr, count, barriers, 0, nullptr);
+        }
     }
 #endif
 
@@ -1107,75 +1112,130 @@ private:
 #endif
     }
 
+    bool wait_slot(StreamSlot & slot) {
+        if (!slot.in_flight) return true;
+        if (vkWaitForFences_(dev_, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            stream_pool_ready_ = false;
+            return false;
+        }
+        slot.in_flight = false;
+        return true;
+    }
+
+    int stream_submit(const void * data, VkDeviceSize bytes, uint32_t M, uint32_t K, const float * const * xs,
+                      int B, const TensorInfo * row_major) {
+        const VkDeviceSize expected = VkDeviceSize(M) * (K / 32) * sizeof(BlockQ4_0);
+        if (!stream_ready() || !data || B <= 0 || B > kMaxBatch ||
+            M == 0 || (M & 3u) != 0 || K == 0 || (K & 31u) != 0 || bytes < expected ||
+            bytes > pool_budget_bytes_ || bytes > max_storage_range_ ||
+            ((M / 4u) + 63u) / 64u > max_group_count_x_) return -1;
+        StreamSlot & slot = slots_[next_slot_];
+        const VkDeviceSize x_need = VkDeviceSize(B) * K * sizeof(float);
+        const VkDeviceSize y_need = VkDeviceSize(B) * M * sizeof(float);
+        const VkDeviceSize other_slots = pool_allocated_bytes_ - slot.w_buf.allocation_size -
+                                         slot.x_buf.allocation_size - slot.y_buf.allocation_size;
+        if (other_slots + pool_size_for(slot.w_buf, bytes) + pool_size_for(slot.x_buf, x_need) +
+            pool_size_for(slot.y_buf, y_need) > pool_budget_bytes_) return -1;
+        const int s = acquire_slot();
+        if (s < 0) return -1;
+        if (!ensure_slot_w(slot, bytes) || !ensure_slot_xy(slot, x_need, y_need)) return -1;
+
+        // A model's weights are immutable and may already be in this slot.
+        if (slot.cached_w_ptr != data || slot.cached_w_bytes != bytes ||
+            slot.cached_w_row_major != (row_major != nullptr)) {
+            slot.cached_w_ptr = nullptr;
+            if (!upload_weights(slot.w_buf, data, static_cast<size_t>(bytes), row_major)) return -1;
+            slot.cached_w_ptr = data;
+            slot.cached_w_bytes = static_cast<size_t>(bytes);
+            slot.cached_w_row_major = row_major != nullptr;
+        }
+        if (!upload_x(slot.x_buf, xs, B, K)) return -1;
+
+        return submit_slot(slot, slot.w_buf.buf, M, K, B) ? s : -1;
+    }
+
     int acquire_slot() {
         const int s = next_slot_;
+        if (!wait_slot(slots_[s])) return -1;
         next_slot_ = (next_slot_ + 1) % kStreamSlots;
-        StreamSlot & slot = slots_[s];
-        if (slot.in_flight) {
-            vkWaitForFences_(dev_, 1, &slot.fence, VK_TRUE, UINT64_MAX);
-            slot.in_flight = false;
-        }
         return s;
     }
 
-    bool alloc_pool_buf(size_t new_sz, Buf & target) {
-        const size_t old_sz = target.size;
-        if (old_sz >= new_sz && target.buf != VK_NULL_HANDLE) return true;
-        const size_t aligned_sz = (new_sz + 4095ULL) & ~size_t(4095ULL);
-        const size_t projected = (pool_allocated_bytes_ - old_sz) + aligned_sz;
-        if (projected > pool_budget_bytes_) {
+    static VkDeviceSize aligned_pool_size(VkDeviceSize bytes) { return (bytes + 4095) & ~VkDeviceSize(4095); }
+    static VkDeviceSize pool_size_for(const Buf & buf, VkDeviceSize bytes) {
+        return buf.size >= bytes ? buf.allocation_size : aligned_pool_size(bytes);
+    }
+
+    bool alloc_pool_buf(VkDeviceSize new_sz, Buf & target) {
+        if (target.size >= new_sz && target.buf != VK_NULL_HANDLE) return true;
+        const VkDeviceSize aligned_sz = aligned_pool_size(new_sz);
+        const VkDeviceSize budget = pool_budget_bytes_ - (pool_allocated_bytes_ - target.allocation_size);
+        if (aligned_sz > budget || aligned_sz > max_storage_range_) {
             return false;
         }
 
         if (target.buf != VK_NULL_HANDLE) {
+            pool_allocated_bytes_ -= static_cast<size_t>(target.allocation_size);
             free_buf(target);
-            pool_allocated_bytes_ -= old_sz;
         }
 
         Buf fresh;
         bool ok = false;
 #if QC_HAS_ANDROID_AHB
         if (use_ahb_pool_) {
-            ok = alloc_ahb_buf(aligned_sz, fresh);
+            ok = alloc_ahb_buf(static_cast<size_t>(aligned_sz), fresh, budget);
         }
 #endif
         if (!ok) {
-            ok = alloc_buf(aligned_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, fresh, /*prefer_cached=*/false);
+            ok = alloc_buf(static_cast<size_t>(aligned_sz), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, fresh,
+                           /*prefer_cached=*/false, budget);
         }
         if (!ok) return false;
 
         target = fresh;
-        pool_allocated_bytes_ += aligned_sz;
+        pool_allocated_bytes_ += static_cast<size_t>(fresh.allocation_size);
         return true;
     }
 
-    bool ensure_slot_w(StreamSlot & slot, size_t w_need) {
+    bool ensure_slot_w(StreamSlot & slot, VkDeviceSize w_need) {
         if (slot.w_buf.size >= w_need && slot.w_buf.buf != VK_NULL_HANDLE) return true;
         slot.cached_w_ptr = nullptr;
+        slot.bound_w = VK_NULL_HANDLE;
         slot.cached_w_bytes = 0;
         return alloc_pool_buf(w_need, slot.w_buf);
     }
 
-    bool ensure_slot_xy(StreamSlot & slot, size_t x_need, size_t y_need) {
+    bool ensure_slot_xy(StreamSlot & slot, VkDeviceSize x_need, VkDeviceSize y_need) {
+        if (slot.x_buf.size < x_need) slot.bound_x = VK_NULL_HANDLE;
+        if (slot.y_buf.size < y_need) slot.bound_y = VK_NULL_HANDLE;
         return alloc_pool_buf(x_need, slot.x_buf) && alloc_pool_buf(y_need, slot.y_buf);
     }
 
-    bool upload_bytes(Buf & dst, const void * src, size_t bytes) {
+    bool upload_weights(Buf & dst, const void * src, size_t bytes, const TensorInfo * row_major) {
+        auto write = [&](void * p) {
+            if (row_major) {
+                PackedQ4_0 tiles;
+                tiles.attach_external(p, static_cast<int>(row_major->ne[1]), static_cast<int>(row_major->ne[0]));
+                for (int r = 0; r < tiles.n_rows; r += 4) tiles.pack_row_group(*row_major, r);
+            } else {
+                std::memcpy(p, src, bytes);
+            }
+        };
 #if QC_HAS_ANDROID_AHB
         if (dst.is_ahb && dst.ahb) {
             void * p = nullptr;
             if (ahb_lock_(dst.ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &p) != 0 || !p) {
                 return false;
             }
-            std::memcpy(p, src, bytes);
-            ahb_unlock_(dst.ahb, nullptr);
-            return true;
+            write(p);
+            if (ahb_unlock_(dst.ahb, nullptr) == 0) return true;
+            stream_pool_ready_ = false;
+            return false;
         }
 #endif
         if (!dst.mapped) return false;
-        std::memcpy(dst.mapped, src, bytes);
-        if (dst.non_coherent) flush_uma(dst);
-        return true;
+        write(dst.mapped);
+        return flush_uma(dst);
     }
 
     bool upload_x(Buf & dst, const float * const * xs, int B, uint32_t K) {
@@ -1187,36 +1247,34 @@ private:
             }
             auto * xm = static_cast<float *>(p);
             for (int b = 0; b < B; ++b) std::memcpy(xm + size_t(b) * K, xs[b], size_t(K) * sizeof(float));
-            ahb_unlock_(dst.ahb, nullptr);
-            return true;
+            if (ahb_unlock_(dst.ahb, nullptr) == 0) return true;
+            stream_pool_ready_ = false;
+            return false;
         }
 #endif
         if (!dst.mapped) return false;
         auto * xm = static_cast<float *>(dst.mapped);
         for (int b = 0; b < B; ++b) std::memcpy(xm + size_t(b) * K, xs[b], size_t(K) * sizeof(float));
-        if (dst.non_coherent) flush_uma(dst);
-        return true;
+        return flush_uma(dst);
     }
 
-    void download_y(Buf & src, float * const * ys, int B, uint32_t M) {
+    bool download_y(Buf & src, float * const * ys, int B, uint32_t M) {
 #if QC_HAS_ANDROID_AHB
         if (src.is_ahb && src.ahb) {
             void * p = nullptr;
-            if (ahb_lock_(src.ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &p) == 0 && p) {
-                const auto * ym = static_cast<const float *>(p);
-                for (int b = 0; b < B; ++b) std::memcpy(ys[b], ym + size_t(b) * M, size_t(M) * sizeof(float));
-                ahb_unlock_(src.ahb, nullptr);
-            }
-            return;
+            if (ahb_lock_(src.ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &p) != 0 || !p) return false;
+            const auto * ym = static_cast<const float *>(p);
+            for (int b = 0; b < B; ++b) std::memcpy(ys[b], ym + size_t(b) * M, size_t(M) * sizeof(float));
+            return ahb_unlock_(src.ahb, nullptr) == 0;
         }
 #endif
-        if (!src.mapped) return;
-        if (src.non_coherent) invalidate_uma(src);
+        if (!src.mapped || !invalidate_uma(src)) return false;
         const auto * ym = static_cast<const float *>(src.mapped);
         for (int b = 0; b < B; ++b) std::memcpy(ys[b], ym + size_t(b) * M, size_t(M) * sizeof(float));
+        return true;
     }
 
-    void submit_slot(StreamSlot & slot, VkBuffer w_buf, uint32_t M, uint32_t K, int B) {
+    bool submit_slot(StreamSlot & slot, VkBuffer w_buf, uint32_t M, uint32_t K, int B) {
         if (slot.bound_w != w_buf || slot.bound_x != slot.x_buf.buf || slot.bound_y != slot.y_buf.buf) {
             bind_bufs(slot.ds, {w_buf, slot.x_buf.buf, slot.y_buf.buf});
             slot.bound_w = w_buf;
@@ -1225,8 +1283,11 @@ private:
         }
         VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
-        vkResetCommandBuffer_(slot.cmd, 0);
-        vkBeginCommandBuffer_(slot.cmd, &bi);
+        if (vkResetCommandBuffer_(slot.cmd, 0) != VK_SUCCESS ||
+            vkBeginCommandBuffer_(slot.cmd, &bi) != VK_SUCCESS) return false;
+#if QC_HAS_ANDROID_AHB
+        transfer_ahb_ownership(slot, w_buf, /*acquire=*/true);
+#endif
         vkCmdBindPipeline_(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_gemm_);
         vkCmdBindDescriptorSets_(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_gemm_, 0, 1, &slot.ds, 0, nullptr);
         uint32_t pc[3] = { M, K / 32u, static_cast<uint32_t>(B) };
@@ -1241,12 +1302,16 @@ private:
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT,
                               0, 1, &mb, 0, nullptr, 0, nullptr);
-        vkEndCommandBuffer_(slot.cmd);
-
-        vkResetFences_(dev_, 1, &slot.fence);
+#if QC_HAS_ANDROID_AHB
+        transfer_ahb_ownership(slot, w_buf, /*acquire=*/false);
+#endif
+        if (vkEndCommandBuffer_(slot.cmd) != VK_SUCCESS ||
+            vkResetFences_(dev_, 1, &slot.fence) != VK_SUCCESS) return false;
         VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &slot.cmd, 0, nullptr };
-        vkQueueSubmit_(queue_, 1, &si, slot.fence);
-        slot.in_flight = true;
+        const VkResult result = vkQueueSubmit_(queue_, 1, &si, slot.fence);
+        if (result == VK_ERROR_DEVICE_LOST) stream_pool_ready_ = false;
+        slot.in_flight = result == VK_SUCCESS;
+        return slot.in_flight;
     }
 
     void release_stream_pool_bufs() {
@@ -1282,11 +1347,17 @@ private:
         return UINT32_MAX;
     }
 
-    bool alloc_buf(size_t sz, VkBufferUsageFlags usage, bool host_vis, Buf & out, bool prefer_cached = false) {
+    bool alloc_buf(size_t sz, VkBufferUsageFlags usage, bool host_vis, Buf & out, bool prefer_cached = false,
+                   VkDeviceSize budget = VK_WHOLE_SIZE) {
         VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr };
         if (vkCreateBuffer_(dev_, &bci, nullptr, &out.buf) != VK_SUCCESS) return false;
         VkMemoryRequirements mr {};
         vkGetBufferMemoryRequirements_(dev_, out.buf, &mr);
+        if (mr.size > budget) {
+            vkDestroyBuffer_(dev_, out.buf, nullptr);
+            out = {};
+            return false;
+        }
         uint32_t mt = UINT32_MAX;
         if (host_vis) {
             if (prefer_cached) {
@@ -1319,16 +1390,22 @@ private:
             out = {};
             return false;
         }
-        vkBindBufferMemory_(dev_, out.buf, out.mem, 0);
+        if (vkBindBufferMemory_(dev_, out.buf, out.mem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer_(dev_, out.buf, nullptr);
+            vkFreeMemory_(dev_, out.mem, nullptr);
+            out = {};
+            return false;
+        }
         if (host_vis) {
-            if (vkMapMemory_(dev_, out.mem, 0, sz, 0, &out.mapped) != VK_SUCCESS) {
-                vkFreeMemory_(dev_, out.mem, nullptr);
+            if (vkMapMemory_(dev_, out.mem, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS) {
                 vkDestroyBuffer_(dev_, out.buf, nullptr);
+                vkFreeMemory_(dev_, out.mem, nullptr);
                 out = {};
                 return false;
             }
         }
         out.size = sz;
+        out.allocation_size = mr.size;
         out.non_coherent = ((mem_props_.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0);
         out.is_ahb = false;
         out.is_host_import = false;
@@ -1345,15 +1422,17 @@ private:
         b = {};
     }
 
-    void bind_bufs(VkDescriptorSet ds, const std::vector<VkBuffer> & bufs) {
-        std::vector<VkDescriptorBufferInfo> infos(bufs.size());
-        std::vector<VkWriteDescriptorSet> writes(bufs.size());
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            infos[i] = { bufs[i], 0, VK_WHOLE_SIZE };
-            writes[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, uint32_t(i), 0, 1,
+    void bind_bufs(VkDescriptorSet ds, std::initializer_list<VkBuffer> bufs) {
+        VkDescriptorBufferInfo infos[3];
+        VkWriteDescriptorSet writes[3];
+        uint32_t i = 0;
+        for (VkBuffer buf : bufs) {
+            infos[i] = { buf, 0, VK_WHOLE_SIZE };
+            writes[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, i, 0, 1,
                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos[i], nullptr };
+            ++i;
         }
-        vkUpdateDescriptorSets_(dev_, uint32_t(writes.size()), writes.data(), 0, nullptr);
+        vkUpdateDescriptorSets_(dev_, i, writes, 0, nullptr);
     }
 
     bool make_pipe(const uint32_t * spv, size_t spv_bytes, uint32_t n_bufs, uint32_t pc_bytes,
@@ -1471,12 +1550,13 @@ public:
     bool init(size_t = 0) { return false; }
     bool alloc_uma(size_t, Buf &, bool = true) { return false; }
     bool import_host_ptr_ro(const void *, size_t, Buf &) { return false; }
-    void flush_uma(const Buf &) {}
-    void invalidate_uma(const Buf &) {}
+    bool flush_uma(const Buf &) { return true; }
+    bool invalidate_uma(const Buf &) { return true; }
     void free_uma(Buf &) {}
     int gemm_packed_q4_buf_submit(const Buf &, uint32_t, uint32_t, const float * const *, int) { return -1; }
     int gemm_packed_q4_stream_submit(const void *, size_t, uint32_t, uint32_t, const float * const *, int) { return -1; }
-    void gemm_packed_q4_slot_wait(int, uint32_t, int, float * const *) {}
+    int gemm_packed_q4_stream_submit(const TensorInfo &, const float * const *, int) { return -1; }
+    bool gemm_packed_q4_slot_wait(int, uint32_t, int, float * const *) { return false; }
     bool gemm_packed_q4_stream(const void *, size_t, uint32_t, uint32_t, const float * const *, int, float * const *) { return false; }
     bool gemm_packed_q4_submit(const Buf &, uint32_t, uint32_t, const float * const *, int) { return false; }
     void gemm_packed_q4_wait(uint32_t, int, float * const *) {}
