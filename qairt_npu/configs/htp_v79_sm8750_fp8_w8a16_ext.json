@@ -1,0 +1,6 @@
+{
+  "backend_extensions": {
+    "shared_library_path": "${QAIRT_SDK_ROOT}/lib/x86_64-linux-clang/libQnnHtpNetRunExtensions.so",
+    "config_file_path": "qairt_npu/configs/htp_v79_sm8750_fp8_w8a16.conf"
+  }
+}
