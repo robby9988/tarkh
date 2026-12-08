@@ -232,13 +232,9 @@ g++ -std=c++20 -O3 -Wall -Wextra -Itools/expert_repack tools/expert_repack/test_
 g++ -std=c++20 -O2 -Wall -Wextra -Iquanta_core quanta_core/main.cpp -o "$out/quanta_core" -pthread -ldl
 g++ -std=c++20 -O2 -Wall -Wextra -Iquanta_core -c quanta_core/quanta_c_api.cpp -o "$out/quanta_c_api.o"
 
-# Node tests and Python entry points
+# Node tests and all tracked Python scripts
 npm test
-PYTHONPYCACHEPREFIX="$out/python-cache" python3 -m py_compile \
-  bin/bench-android-vulkan-k7.py bin/build-inkling-dense-q4.py bin/serve.py \
-  scripts/adb_ab_benchmark.py scripts/bench_ceiling_qwen4.py \
-  scripts/sweep_moe_thresh.py scripts/tarkh_terminal_demo.py \
-  evals/reasoning_suite/eval_reasoning_loops.py
+git ls-files -z -- '*.py' | PYTHONPYCACHEPREFIX="$out/python-cache" xargs -0 python3 -m py_compile
 python3 evals/reasoning_suite/eval_reasoning_loops.py --dry-run
 ```
 
