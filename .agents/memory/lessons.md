@@ -27,3 +27,11 @@ Apple CI 已覆盖这批 CPU 改动。`posix_fadvise` 调用用 `!defined(__APPL
 ## Vulkan · 合并时使用同一份显存预算
 
 上游 `--vk-lock` 会为常驻的模型或专家 slab 分配 Vulkan 内存，本仓 PR #3 的 `--vk-pool-mb` 约束流式缓冲池。Adreno 与 CPU 共享物理内存。两条路径接在一起时，需要把常驻 slabs、在途流式槽、工作缓冲区和扩容期间新旧缓冲区并存的峰值计入同一份堆及设备 RAM 预算。同一个 AHB/Vulkan 共享分配按实际底层分配计一次，并用 Vulkan 内存需求的大小核算。以 12 GB 兼容档为先；在 16 GB 档实测余量后再放宽设备配置。
+
+## 性能文档 · 标明来源和复测状态
+
+上游 `v1.2.0` 的 Galaxy S24 Ultra 历史基线、`bench_ceiling_qwen4.py` 的理论模型和独立分支的真机结果都要署明来源。严禁将上游历史数字写成独立分支优化后的实测。合入优化或适配后，将吞吐、TTFT、内存、热衰减标为 **Pending Re-benchmark / 待真机复测**，附可执行命令。跑完后随结果记录构建提交、设备、模型、选项和温控条件。
+
+## CI · Android/Linux 核心门禁放在 Ubuntu
+
+Android/Linux 项目以 `ubuntu-latest` 为主要 CI，覆盖 Host C++20、Node、Python 和 ARM64 交叉编译，并用 Android NDK 真正构建、核验和上传两份 Dual-ISA 引擎，同时编译 Vulkan/AHB 探针。Apple 原生构建在 `main` 验证，Flutter iOS/macOS 打包按需手动触发，避免免费 macOS runner 排队取消干扰日常核心门禁。
