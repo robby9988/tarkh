@@ -159,6 +159,11 @@ struct EngineOptions {
     int io_threads = 2;             // Wave 11: async flash pread() worker threads for expert slab cache
     int moe_spec_budget = 0;        // Wave 12: Root-Protected MoE-Spec verify expert cap (0=exact; e.g. 18 locks Root+Top1 100%, caps deep branches)
     bool use_tmac = true;           // Wave 12: On-the-fly ARM64 T-MAC g=2 LUT repacking in RssAnon slab cache (1.7-1.8x faster Q2_0, 0 extra RAM!)
+    std::string dump_expert_trace_path;
+    std::string proactive_moe_slab_path;
+    int proactive_moe_cache_mib = 256;
+    int proactive_moe_cpu = -1;
+    float proactive_moe_skip_thresh = -1.0f; // -1 keeps the ProactiveExpertEngine default.
 };
 
 struct ShortConvSnapshot {

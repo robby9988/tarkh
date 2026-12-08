@@ -20,6 +20,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -37,8 +39,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
-#include <pthread.h>
+#if defined(__linux__) && !defined(__APPLE__)
 #include <sched.h>
 #endif
 
@@ -239,7 +240,7 @@ public:
 
 private:
     void evict_page_cache(int fd, uint64_t offset, size_t len) const noexcept {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__APPLE__)
         if (fadvise_dontneed_ && fd >= 0 && len > 0) {
             ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
         }
@@ -250,7 +251,7 @@ private:
 #endif
     }
 
-    bool fadvise_dontneed_ = true;
+    [[maybe_unused]] bool fadvise_dontneed_ = true;
 };
 
 // Extensible io_uring hook for future Android 14+ / Linux 5.10+ SQE/CQE batched UFS 4.0 reads.
@@ -791,19 +792,21 @@ struct ResolvedExpert {
     size_t bytes = 0;
     bool is_hot = false;
     int cold_slot_index = -1;
+    const uint8_t * up = nullptr;
+    const uint8_t * down = nullptr;
 };
 
 class ScopedExpertBatch {
 public:
     ScopedExpertBatch() = default;
-    ScopedExpertBatch(ColdExpertCache * cache, std::vector<ResolvedExpert> experts)
-        : cache_(cache), experts_(std::move(experts)) {}
+    ScopedExpertBatch(ColdExpertCache * cache, std::vector<ResolvedExpert> experts, bool complete = true)
+        : cache_(cache), experts_(std::move(experts)), complete_(complete) {}
 
     ScopedExpertBatch(const ScopedExpertBatch &) = delete;
     ScopedExpertBatch & operator=(const ScopedExpertBatch &) = delete;
 
     ScopedExpertBatch(ScopedExpertBatch && o) noexcept
-        : cache_(o.cache_), experts_(std::move(o.experts_)) {
+        : cache_(o.cache_), experts_(std::move(o.experts_)), complete_(o.complete_) {
         o.cache_ = nullptr;
     }
 
@@ -812,6 +815,7 @@ public:
             release_all();
             cache_ = o.cache_;
             experts_ = std::move(o.experts_);
+            complete_ = o.complete_;
             o.cache_ = nullptr;
         }
         return *this;
@@ -821,6 +825,7 @@ public:
 
     const std::vector<ResolvedExpert> & experts() const noexcept { return experts_; }
     size_t size() const noexcept { return experts_.size(); }
+    bool complete() const noexcept { return complete_; }
 
     void release_all() {
         if (cache_ != nullptr) {
@@ -837,6 +842,7 @@ public:
 private:
     ColdExpertCache * cache_ = nullptr;
     std::vector<ResolvedExpert> experts_;
+    bool complete_ = true;
 };
 
 // ----------------------------------------------------------------------------
@@ -850,7 +856,7 @@ public:
           expert_bytes_(expert_total_bytes(cfg.n_embd, cfg.n_ff_exp, cfg.cold_quant)),
           predictor_(cfg.n_layer, cfg.n_expert, cfg.n_embd),
           cold_cache_(cfg.max_cold_cache_bytes, expert_bytes_, cfg.eviction_policy),
-          hot_ptrs_(static_cast<size_t>(cfg.n_layer) * static_cast<size_t>(cfg.n_expert), nullptr) {
+          hot_weights_(static_cast<size_t>(cfg.n_layer) * static_cast<size_t>(cfg.n_expert)) {
         if (!reader_) {
             reader_ = std::make_shared<PreadBlockReader>(cfg_.enable_fadvise_dontneed);
         }
@@ -897,8 +903,14 @@ public:
 
     // Register a hot expert permanently resident in RAM.
     void register_hot_expert(int layer, int expert_id, const uint8_t * ram_ptr) {
+        register_hot_expert(layer, expert_id, ram_ptr, nullptr, nullptr);
+    }
+
+    // Hot GGUF matrices live in separate tensors.
+    void register_hot_expert(int layer, int expert_id, const uint8_t * gate,
+                             const uint8_t * up, const uint8_t * down) {
         validate_coords(layer, expert_id);
-        hot_ptrs_[flat_idx(layer, expert_id)] = ram_ptr;
+        hot_weights_[flat_idx(layer, expert_id)] = {gate, up, down};
     }
 
     // Register a cold expert backed by UFS 4.0.
@@ -910,7 +922,7 @@ public:
 
     bool is_hot(int layer, int expert_id) const noexcept {
         if (layer < 0 || layer >= cfg_.n_layer || expert_id < 0 || expert_id >= cfg_.n_expert) return false;
-        return hot_ptrs_[flat_idx(layer, expert_id)] != nullptr;
+        return hot_weights_[flat_idx(layer, expert_id)].gate != nullptr;
     }
 
     // Called during Layer l's Attention / DeltaNet compute phase.
@@ -958,7 +970,12 @@ public:
         int layer_l,
         const std::vector<int> & true_experts,
         const std::vector<float> & true_weights) {
+        return resolve_layer_experts(layer_l, std::span<const int>(true_experts),
+                                     std::span<const float>(true_weights));
+    }
 
+    ScopedExpertBatch resolve_layer_experts(
+        int layer_l, std::span<const int> true_experts, std::span<const float> true_weights) {
         const size_t K = std::min(true_experts.size(), true_weights.size());
         std::vector<ResolvedExpert> resolved;
         resolved.reserve(K);
@@ -975,10 +992,13 @@ public:
             const int eid = true_experts[k];
             const float w = true_weights[k];
             if (is_hot(layer_l, eid)) {
+                const auto & weights = hot_weights_[flat_idx(layer_l, eid)];
                 ResolvedExpert re;
                 re.expert_id = eid;
                 re.weight = w;
-                re.data = hot_ptrs_[flat_idx(layer_l, eid)];
+                re.data = weights.gate;
+                re.up = weights.up;
+                re.down = weights.down;
                 re.bytes = expert_bytes_;
                 re.is_hot = true;
                 resolved.push_back(re);
@@ -1029,7 +1049,7 @@ public:
         });
 
         // Second pass: SmallTide Adaptive Skip vs Synchronous fallback pread().
-        bool any_skipped = false;
+        size_t skipped = 0;
         for (size_t i = 0; i < misses.size(); ++i) {
             const auto & m = misses[i];
             // Because misses is sorted by descending weight, load highest-weight misses first
@@ -1040,7 +1060,7 @@ public:
             if (cfg_.enable_adaptive_skip &&
                 can_skip_for_floor &&
                 m.weight < cfg_.adaptive_skip_weight_thresh) {
-                any_skipped = true;
+                ++skipped;
                 std::lock_guard<std::mutex> lk(stats_mu_);
                 stats_.adaptive_skips++;
                 stats_.skipped_io_ms += estimate_single_read_ms();
@@ -1098,14 +1118,21 @@ public:
         }
 
         // Renormalize weights if any cold experts were skipped (SmallTide conservation).
-        if (any_skipped && !resolved.empty()) {
+        if (skipped > 0 && !resolved.empty()) {
             float wsum = 0.0f;
             for (const auto & e : resolved) wsum += e.weight;
             const float inv = 1.0f / std::max(wsum, 1e-12f);
             for (auto & e : resolved) e.weight *= inv;
         }
 
-        return ScopedExpertBatch(&cold_cache_, std::move(resolved));
+        const size_t slice_bytes = expert_bytes_ / 3;
+        for (auto & e : resolved) {
+            if (e.is_hot) continue;
+            e.up = e.data + slice_bytes;
+            e.down = e.data + 2 * slice_bytes;
+        }
+        const bool complete = resolved.size() + skipped == K;
+        return ScopedExpertBatch(&cold_cache_, std::move(resolved), complete);
     }
 
     ProactiveStats snapshot_stats() const {
@@ -1209,13 +1236,16 @@ private:
     }
 
     void pin_control_plane_thread() const noexcept {
-#if defined(__linux__)
-        if (cfg_.control_plane_cpu_core >= 0) {
+#if defined(__linux__) && !defined(__APPLE__)
+        const int core = cfg_.control_plane_cpu_core;
+        if (core < 0) return;
+        if (core < CPU_SETSIZE) {
             cpu_set_t cpuset;
             CPU_ZERO(&cpuset);
-            CPU_SET(cfg_.control_plane_cpu_core, &cpuset);
-            ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+            CPU_SET(core, &cpuset);
+            if (::sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) == 0) return;
         }
+        std::fprintf(stderr, "proactive MoE: could not pin I/O worker to CPU %d\n", core);
 #endif
     }
 
@@ -1241,7 +1271,12 @@ private:
 
     LookaheadRouterPredictor predictor_;
     ColdExpertCache cold_cache_;
-    std::vector<const uint8_t *> hot_ptrs_;
+    struct HotWeights {
+        const uint8_t * gate = nullptr;
+        const uint8_t * up = nullptr;
+        const uint8_t * down = nullptr;
+    };
+    std::vector<HotWeights> hot_weights_;
 
     mutable std::mutex loc_mu_;
     std::unordered_map<ExpertKey, ExpertDiskLocation, ExpertKeyHash> cold_locs_;

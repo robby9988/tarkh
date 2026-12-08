@@ -12,6 +12,7 @@
 #include "qwen4_phase_sampler.hpp"
 #include "qwen4exp.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +24,6 @@
 #include <sys/resource.h>
 #include <vector>
 #if defined(__linux__)
-#include <charconv>
 #include <sched.h>
 #endif
 
@@ -205,6 +205,39 @@ int main(int argc, char ** argv) {
         else if (a == "--moe-thresh" && i + 1 < argc) opts.moe_drop_thresh = std::atof(argv[++i]);
         else if (a == "--moe-k-min" && i + 1 < argc) opts.moe_k_min = std::atoi(argv[++i]);
         else if (a == "--moe-spec-budget" && i + 1 < argc) opts.moe_spec_budget = std::atoi(argv[++i]);
+        else if (a == "--dump-expert-trace" || a == "--proactive-moe-slab" ||
+                 a == "--proactive-moe-cache-mb" || a == "--proactive-moe-cpu" || a == "--proactive-moe-skip-thresh") {
+            if (i + 1 == argc || std::string_view(argv[i + 1]).starts_with("--") || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "quanta_core: %s requires a value\n", a.c_str());
+                return 1;
+            }
+            const char * value = argv[++i];
+            if (a == "--dump-expert-trace") {
+                opts.dump_expert_trace_path = value;
+            } else if (a == "--proactive-moe-slab") {
+                opts.proactive_moe_slab_path = value;
+            } else if (a == "--proactive-moe-skip-thresh") {
+                char * end = nullptr;
+                const float threshold = std::strtof(value, &end);
+                if (end == value || *end != '\0' || !(threshold >= 0.0f && threshold <= 1.0f)) {
+                    std::fprintf(stderr, "quanta_core: %s expects a number in [0, 1]\n", a.c_str());
+                    return 1;
+                }
+                opts.proactive_moe_skip_thresh = threshold;
+            } else {
+                const char * end = value + std::strlen(value);
+                int n = 0;
+                const auto parsed = std::from_chars(value, end, n);
+                const bool is_cache = a == "--proactive-moe-cache-mb";
+                if (parsed.ec != std::errc{} || parsed.ptr != end || n < (is_cache ? 1 : -1)) {
+                    std::fprintf(stderr, "quanta_core: %s expects %s\n", a.c_str(),
+                                 is_cache ? "a positive integer" : "-1 or a nonnegative core ID");
+                    return 1;
+                }
+                if (is_cache) opts.proactive_moe_cache_mib = n;
+                else opts.proactive_moe_cpu = n;
+            }
+        }
         else if (a == "--no-tmac") opts.use_tmac = false;
         else if (a == "--loop-k-decay") opts.loop_k_decay = true;
         else if (a == "--ctx-probe-warm") ctx_probe_warm = true;
@@ -270,8 +303,14 @@ int main(int argc, char ** argv) {
                      "         --streaming-prefetch | --no-streaming-prefetch\n"
                      "         --phase-sampler (opt-in for CLI decode and non-greedy HTTP chat)\n"
                      "         --think-budget N (thinking tokens, default %d, 0 = unlimited)\n"
+                     "         --dump-expert-trace CSV (write cumulative routes on clean exit)\n"
+                     "         --proactive-moe-slab PATH (enable proactive cold expert loading)\n"
+                     "         --proactive-moe-cache-mb MiB (cold weights cache cap, default 256)\n"
+                     "         --proactive-moe-cpu CORE (Linux/Android I/O worker affinity, default -1 = auto)\n"
+                     "         --proactive-moe-skip-thresh F (SmallTide skip threshold, default %.2f, 0 = disabled)\n"
                      "  Linux: --cpu-mask HEX|LIST --cpu-cluster perf-only|all --madv-hugepage\n",
-                     qc::PhaseSamplerConfig{}.think_budget_tokens);
+                     qc::PhaseSamplerConfig{}.think_budget_tokens,
+                     tarkh::proactive::ProactiveEngineConfig{}.adaptive_skip_weight_thresh);
         return help ? 0 : 1;
     }
 
@@ -382,6 +421,10 @@ int main(int argc, char ** argv) {
     qc::GgufFile gguf;
     gguf.open(model_path);
     const std::string arch_name = gguf.get_str("general.architecture");
+    if (arch_name != "qwen4exp" && (!opts.dump_expert_trace_path.empty() || !opts.proactive_moe_slab_path.empty())) {
+        std::fprintf(stderr, "quanta_core: --dump-expert-trace and --proactive-moe-slab require a Qwen4Exp model\n");
+        return 1;
+    }
     // Auto-size MiniCPM5 LRU expert cache when model > 70% of currently available RAM (prevents 8-12 GB phone thrashing!)
     if (arch_name == "minicpm5_moe" && expert_cache_mib < 0 && opts.ram_reserve_mib <= 0) {
         size_t avail_mib = 0;
@@ -956,7 +999,7 @@ int main(int argc, char ** argv) {
     }
 
     // Auto-dispatch Qwen4Exp (Qwen4-35B-A3B / Qwen3.8-Flash-Next) -> dedicated Zero-LUT NEON/i8mm + pread PLE engine!
-    if (arch_name == "qwen4exp") {
+    if (arch_name == "qwen4exp") try {
         qc::Qwen4ExpEngine q4(gguf, pool, opts);
         if (madv_hugepage) q4.apply_hugepage_advice(true);
         if (router_fp16) q4.set_router_fp16(true);
@@ -1510,6 +1553,10 @@ int main(int argc, char ** argv) {
             std::fflush(stdout);
         }
         return 0;
+    } catch (const std::exception & ex) {
+        if (opts.proactive_moe_slab_path.empty() && opts.dump_expert_trace_path.empty()) throw;
+        std::fprintf(stderr, "quanta_core [qwen4exp]: %s\n", ex.what());
+        return 1;
     }
 
     qc::Inkling2Engine engine(gguf, pool, opts);
