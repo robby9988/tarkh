@@ -119,7 +119,11 @@ int main(int argc, char ** argv) {
     bool spec_k_set = false;
     float spec_min_p = 0.50f;
     float draft_conf = 0.35f;
+#if defined(__ANDROID__)
+    int df2_vocab = 32768;
+#else
     int df2_vocab = 131072;
+#endif
     int spec_suffix_bypass_len = 3;
     bool madv_hugepage = false;
     bool router_fp16 = false;

@@ -1174,7 +1174,7 @@ private:
 
     int H_ = 2048, L_ = 5, NH_ = 16, NKV_ = 2, HD_ = 128, I_ = 6144;
     int window_ = 2048, block_size_ = 8, group_ = 16, mask_token_ = 248077;
-    int rank_ = 256, top_k_ = 16, vocab_ = 248320, draft_vocab_ = 131072;
+    int rank_ = 256, top_k_ = 16, vocab_ = 248320, draft_vocab_ = 32768;
     float rope_theta_ = 10000000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     std::unordered_map<std::string, PackTensor> tensors_;
