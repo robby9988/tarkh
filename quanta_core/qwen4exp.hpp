@@ -6,13 +6,19 @@
 #include "inkling2.hpp"
 #include "kernels.hpp"
 #include "pool.hpp"
+#include "qwen4_dflash2.hpp"
+#include "qwen4_eagle3.hpp"
+#include "qwen4_mtp.hpp"
+#include "speculate.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -21,6 +27,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -453,6 +460,12 @@ private:
 
 class Qwen4ExpEngine {
 public:
+    // Wave 9: Native ARMv8.2 FP16 DeltaNet state (60 MiB -> 30 MiB, 32 KB/head fits 100% in L1D 64 KB, 2x less BW!)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    using SsmElem = __fp16;
+#else
+    using SsmElem = float;
+#endif
     Qwen4ExpEngine(const GgufFile & gguf, ThreadPool & pool, const EngineOptions & opts)
         : gguf_(gguf), pool_(pool), opts_(opts) {
         load_config();
@@ -662,6 +675,89 @@ public:
     int pos() const { return pos_; }
     const TensorInfo * tok_embd_tensor() const { return tok_embd_; }
     const TensorInfo * output_tensor() const { return output_; }
+    const PackedQ4_0 * packed_output_weight() const {
+        const PackedQ4Slot * ps = (output_ && output_->type == TensorType::Q4_0) ? find_packed_q4(output_) : nullptr;
+        return (ps && ps->packed.tiles) ? &ps->packed : nullptr;
+    }
+    void attach_spec_drafters(Qwen4Dflash2Drafter * df2, SuffixDrafterV5 * suffix = nullptr,
+                              Qwen4Eagle3Drafter * e3 = nullptr, Qwen4MtpDrafter * mtp = nullptr) {
+        attached_df2_ = df2;
+        attached_suffix_ = suffix;
+        attached_e3_ = e3;
+        attached_mtp_ = mtp;
+    }
+    void note_suffix_accept(int n_acc) {
+        suffix_last_acc_ = n_acc;
+        if (attached_suffix_) attached_suffix_->note_accept(n_acc);
+    }
+    int suffix_last_acc() const { return suffix_last_acc_; }
+
+    // Experimental switch (default OFF): compact FP16 router weights (2x lower router DRAM BW)
+    void set_router_fp16(bool enable) {
+        router_fp16_ = enable;
+        if (!enable) {
+            router_w_fp16_.clear();
+            return;
+        }
+        const int H = cfg_.n_embd;
+        const int E = cfg_.n_expert;
+        router_w_fp16_.resize(cfg_.n_layer);
+        std::vector<float> tmp(static_cast<size_t>(H));
+        for (int l = 0; l < cfg_.n_layer; ++l) {
+            const auto & w = *layers_[l].ffn_gate_inp;
+            auto & dst = router_w_fp16_[l];
+            dst.resize(static_cast<size_t>(E) * H);
+            for (int e = 0; e < E; ++e) {
+                dequant_row(w, e, tmp.data());
+                uint16_t * out_row = dst.data() + static_cast<size_t>(e) * H;
+                for (int i = 0; i < H; ++i) out_row[i] = fp32_to_fp16(tmp[i]);
+            }
+        }
+    }
+    bool router_fp16() const { return router_fp16_; }
+
+    // Optional THP (MADV_HUGEPAGE) on Linux/Android for weight mmap & large state buffers (silent fallback)
+    void apply_hugepage_advice(bool enable) {
+        madv_hugepage_ = enable;
+        if (!enable) return;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        const size_t ps = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+        auto advise_range = [ps](const void * ptr, size_t bytes) {
+            if (!ptr || bytes < ps) return;
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(ptr) & ~(ps - 1);
+            const uintptr_t a1 = (reinterpret_cast<uintptr_t>(ptr) + bytes + ps - 1) & ~(ps - 1);
+            if (a1 > a0) {
+                (void)::madvise(reinterpret_cast<void *>(a0), a1 - a0, MADV_HUGEPAGE);
+            }
+        };
+        // 1) Read-only GGUF weight mmap (skip lazy flash PLE table to avoid 2 MiB fault amplification)
+        for (const auto & kv : gguf_.tensors()) {
+            if (kv.first == "per_layer_token_embd.weight") continue;
+            advise_range(kv.second.data, kv.second.total_bytes());
+        }
+        // 2) Large state buffers (DeltaNet states, KV caches, hot PLE cache)
+        for (const auto & s : ssm_state_) {
+            if (!s.empty()) advise_range(s.data(), s.size() * sizeof(SsmElem));
+        }
+        for (const auto & kv : kv_caches_) {
+            if (!kv.k.empty())  advise_range(kv.k.data(),  kv.k.size()  * sizeof(BlockQ8_0));
+            if (!kv.v.empty())  advise_range(kv.v.data(),  kv.v.size()  * sizeof(BlockQ8_0));
+            if (!kv.v4.empty()) advise_range(kv.v4.data(), kv.v4.size() * sizeof(BlockQ4_0));
+        }
+        if (!ple_cache_.sets.empty()) {
+            advise_range(ple_cache_.sets.data(), ple_cache_.sets.size() * sizeof(PleRowCache::Set));
+        }
+#endif
+    }
+    bool madv_hugepage() const { return madv_hugepage_; }
+
+    // PLE hot cache controls & telemetry
+    void reset_ple_cache(int mib) {
+        if (cfg_.has_ple && ple_table_) ple_cache_.init(mib, ple_row_bytes_);
+    }
+    uint64_t ple_cache_hits() const { return ple_cache_.hits_; }
+    uint64_t ple_cache_misses() const { return ple_cache_.misses_; }
+    size_t ple_cache_capacity_rows() const { return ple_cache_.sets.size() * PleRowCache::kWays; }
     const std::vector<float> & logits() const { return logits_; }
     const std::vector<float> & last_hidden() const { return last_hidden_; }
     const std::vector<float> & last_res_hc() const { return res_hc_; }
@@ -698,6 +794,7 @@ public:
         spec_recording_ = true;
         spec_tree_mode_ = false;
         spec_B_ = B;
+        spec_logits_from_ = B;
         spec_pos_ = pos_;
         spec_tok_len_ = tok_history_.size();
         spec_ple_hist_pos_ = ple_hist_pos_;
@@ -810,6 +907,12 @@ public:
             }
         }
         if (n_acc <= 0) return;
+        const int last = acc_nodes[n_acc - 1];
+        res_hc_ = batch_res_hc_[last];
+        last_hidden_ = batch_hidden_[last];
+        copy_batch_tap(last);
+        logits_current_ = last >= spec_logits_from_;
+        if (logits_current_) logits_ = batch_logits_[last];
         const int dk = cfg_.ssm_d_state;
         const int nk = cfg_.ssm_n_group;
         const int nv = cfg_.ssm_dt_rank;
@@ -819,7 +922,7 @@ public:
         const int kv_dim = k_dim + v_dim;
         const int K = cfg_.ssm_conv_k;
         const int H_conv = K - 1;
-        pool_.begin_active();
+        begin_cpu_inference(pool_);
         pool_.parallel_steal(cfg_.n_layer, 1, [&](int l0, int l1) {
             for (int l = l0; l < l1; ++l) {
                 if (!cfg_.is_recr[l]) continue;
@@ -874,6 +977,13 @@ public:
         spec_recording_ = false;
         spec_tree_mode_ = false;
         tok_history_.clear();
+        logits_current_ = false;
+        std::fill(last_tap_.begin(), last_tap_.end(), 0.0f);
+        if (attached_df2_) attached_df2_->reset();
+        if (attached_e3_) attached_e3_->reset();
+        if (attached_mtp_) attached_mtp_->reset();
+        if (attached_suffix_) attached_suffix_->reset();
+        suffix_last_acc_ = 0;
         for (auto & s : ssm_conv_state_) std::fill(s.begin(), s.end(), 0.0f);
         for (auto & s : ssm_state_) std::fill(s.begin(), s.end(), static_cast<SsmElem>(0.0f));
         std::fill(ple_conv_hist_.begin(), ple_conv_hist_.end(), 0.0f);
@@ -894,8 +1004,185 @@ public:
     void restore_batch_step(int step_idx) {
         if (spec_recording_) commit_spec_verify(step_idx + 1);
     }
-    bool save_slot(const std::string & /*path*/, const std::vector<int32_t> & /*tokens*/) const { return false; }
-    bool restore_slot(const std::string & /*path*/, std::vector<int32_t> & /*tokens*/) { return false; }
+    struct Qwen4SlotHeader {
+        char magic[8];          // "Q4SLOT01" (legacy) or "Q4SLOT02"
+        uint32_t version;
+        uint32_t flags;         // KV, PLE, SSM, drafter and logit state
+        uint64_t model_sig;     // model fingerprint
+        uint64_t prefix_hash;   // FNV-1a hash of saved prefix tokens
+        uint32_t n_tokens;      // saved tokens.size()
+        uint32_t pos;           // engine pos_
+        uint32_t tok_hist_len;  // tok_history_.size()
+        uint32_t n_layer;
+        uint32_t n_embd;
+        uint32_t n_head_kv;
+        uint32_t n_head_dim;
+        uint32_t n_full_attn;
+        uint32_t n_recr;
+        uint32_t ssm_conv_k;
+        uint32_t ssm_d_state;
+        uint32_t ssm_n_group;
+        uint32_t ssm_dt_rank;
+        uint32_t ple_hist_pos;
+        uint32_t ple_conv_len;
+        int32_t  suffix_last_acc;
+        uint32_t df2_tap_len;
+        uint32_t df2_sig;       // reserved in v1
+    };
+
+    struct Qwen4SlotSnapshot {
+        Qwen4SlotHeader hdr {};
+        std::vector<int32_t> tokens;
+        std::vector<int32_t> tok_history;
+        std::vector<float> res_hc;
+        std::vector<float> last_hidden;
+        std::vector<float> logits;
+        std::vector<float> last_tap;
+        std::vector<std::vector<float>> ssm_conv_state;
+        std::vector<std::vector<SsmElem>> ssm_state;
+        std::vector<float> ple_conv_hist;
+        std::vector<std::vector<BlockQ8_0>> kv_k;
+        std::vector<std::vector<BlockQ8_0>> kv_v;
+        std::vector<std::vector<BlockQ4_0>> kv_v4;
+        bool has_df2 = false;
+        Qwen4Dflash2Drafter::StateSnapshot df2_state;
+    };
+
+    static inline uint64_t hash_token_prefix(const std::vector<int32_t> & toks) {
+        uint64_t h = 14695981039346656037ull;
+        for (int32_t t : toks) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(t));
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    uint64_t model_signature() const {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        for (int v : {cfg_.n_layer, cfg_.n_embd, cfg_.n_head, cfg_.n_head_kv, cfg_.n_head_dim,
+                      cfg_.n_vocab, cfg_.n_expert, cfg_.ssm_d_state, cfg_.ssm_dt_rank, cfg_.ssm_conv_k,
+                      cfg_.has_ple ? 1 : 0}) mix(static_cast<uint64_t>(v));
+        mix(gguf_.file_size());
+        // Keep the original model signature for Q4SLOT01. New files also bind the inference options.
+        if (tok_embd_) mix(tok_embd_->offset ^ (static_cast<uint64_t>(tok_embd_->type) << 32));
+        if (output_) mix(output_->offset ^ (static_cast<uint64_t>(output_->type) << 32));
+        return h;
+    }
+
+    static bool peek_slot_header(const std::string & path, Qwen4SlotHeader & hdr) {
+        SlotFile fp(std::fopen(path.c_str(), "rb"));
+        return fp && std::fread(&hdr, sizeof(hdr), 1, fp.get()) == 1 && slot_version_valid(hdr);
+    }
+
+    bool save_slot_mem(Qwen4SlotSnapshot & snap, const std::vector<int32_t> & tokens) const {
+        if (!can_save_slot(tokens)) return false;
+        snap.hdr = make_slot_header(tokens);
+        snap.tokens = tokens;
+        snap.tok_history = tok_history_;
+        snap.res_hc = res_hc_;
+        snap.last_hidden = last_hidden_;
+        snap.logits = logits_;
+        snap.last_tap = last_tap_;
+        snap.ssm_conv_state = ssm_conv_state_;
+        snap.ssm_state = ssm_state_;
+        snap.ple_conv_hist = ple_conv_hist_;
+        snap.kv_k.resize(kv_caches_.size());
+        snap.kv_v.resize(kv_caches_.size());
+        snap.kv_v4.resize(kv_caches_.size());
+        for (size_t i = 0; i < kv_caches_.size(); ++i) {
+            const auto & kv = kv_caches_[i];
+            const size_t count = static_cast<size_t>(pos_) * kv.n_kv * kv.n_blk;
+            snap.kv_k[i].assign(kv.k.begin(), kv.k.begin() + count);
+            if (kv.v_q4) {
+                snap.kv_v[i].clear();
+                snap.kv_v4[i].assign(kv.v4.begin(), kv.v4.begin() + count);
+            } else {
+                snap.kv_v4[i].clear();
+                snap.kv_v[i].assign(kv.v.begin(), kv.v.begin() + count);
+            }
+        }
+        snap.has_df2 = (snap.hdr.flags & kSlotDf2) != 0;
+        if (snap.has_df2) return attached_df2_->save_state_mem(snap.df2_state);
+        snap.df2_state = {};
+        return true;
+    }
+
+    bool restore_slot_mem(const Qwen4SlotSnapshot & snap, std::vector<int32_t> & tokens) {
+        const auto & h = snap.hdr;
+        if (!valid_slot_header(h) || !valid_slot_tokens(snap) ||
+            snap.res_hc.size() != res_hc_.size() || snap.last_hidden.size() != last_hidden_.size() ||
+            snap.logits.size() != logits_.size() || snap.last_tap.size() != h.df2_tap_len ||
+            snap.ple_conv_hist.size() != ple_conv_hist_.size() ||
+            snap.ssm_conv_state.size() != ssm_conv_state_.size() || snap.ssm_state.size() != ssm_state_.size() ||
+            snap.kv_k.size() != kv_caches_.size() || snap.kv_v.size() != kv_caches_.size() ||
+            snap.kv_v4.size() != kv_caches_.size() || snap.has_df2 != ((h.flags & kSlotDf2) != 0)) return false;
+        for (int l = 0; l < cfg_.n_layer; ++l) {
+            if (snap.ssm_conv_state[l].size() != ssm_conv_state_[l].size() ||
+                snap.ssm_state[l].size() != ssm_state_[l].size()) return false;
+        }
+        for (size_t i = 0; i < kv_caches_.size(); ++i) {
+            const auto & kv = kv_caches_[i];
+            const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
+            if (snap.kv_k[i].size() != count || snap.kv_v4[i].size() != (kv.v_q4 ? count : 0) ||
+                snap.kv_v[i].size() != (kv.v_q4 ? 0 : count)) return false;
+        }
+        if (snap.has_df2 && !valid_slot_df2(snap)) return false;
+        install_slot(snap, tokens);
+        return true;
+    }
+
+    bool save_slot(const std::string & path, const std::vector<int32_t> & tokens) const {
+        if (path.empty() || !can_save_slot(tokens)) return false;
+        std::string tmp_path = path + ".XXXXXX";
+        const int fd = ::mkstemp(tmp_path.data());
+        if (fd < 0) return false;
+        FILE * fp = ::fdopen(fd, "wb");
+        if (!fp) {
+            ::close(fd);
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+
+        const Qwen4SlotHeader h = make_slot_header(tokens);
+        auto write = [fp](const auto & v, size_t count) {
+            return count == 0 || std::fwrite(v.data(), sizeof(v[0]), count, fp) == count;
+        };
+        bool ok = std::fwrite(&h, sizeof(h), 1, fp) == 1;
+        ok = ok && write(tokens, tokens.size());
+        ok = ok && visit_slot_vectors(*this, h, write);
+        if (ok && (h.flags & kSlotDf2)) ok = attached_df2_->save_state_fp(fp);
+        if (std::fclose(fp) != 0) ok = false;
+        if (ok && std::rename(tmp_path.c_str(), path.c_str()) == 0) return true;
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+
+    bool restore_slot(const std::string & path, std::vector<int32_t> & tokens,
+                      const std::vector<int32_t> * expected_prefix = nullptr) {
+        SlotFile fp(std::fopen(path.c_str(), "rb"));
+        if (!fp) return false;
+        Qwen4SlotSnapshot snap;
+        auto & h = snap.hdr;
+        if (std::fread(&h, sizeof(h), 1, fp.get()) != 1 || !valid_slot_header(h)) return false;
+        struct stat st {};
+        if (::fstat(::fileno(fp.get()), &st) != 0 || st.st_size < 0 ||
+            static_cast<uint64_t>(st.st_size) < slot_trunk_bytes(h)) return false;
+
+        auto read = [&](auto & v, size_t count) {
+            v.resize(count);
+            return count == 0 || std::fread(v.data(), sizeof(v[0]), count, fp.get()) == count;
+        };
+        if (!read(snap.tokens, h.n_tokens) || (expected_prefix && snap.tokens != *expected_prefix)) return false;
+        if (!read_slot_vectors(snap, read) || !valid_slot_tokens(snap)) return false;
+        snap.has_df2 = (h.flags & kSlotDf2) != 0;
+        if (snap.has_df2 && (!Qwen4Dflash2Drafter::read_state_fp(fp.get(), snap.df2_state, slot_df2_target(h)) ||
+                            !valid_slot_df2(snap))) return false;
+        if (std::fgetc(fp.get()) != EOF || std::ferror(fp.get())) return false;
+        fp.reset();
+        install_slot(snap, tokens);
+        return true;
+    }
 
     int32_t argmax_vec(const std::vector<float> & v) const {
         return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
@@ -907,7 +1194,7 @@ public:
         using Clock = std::chrono::steady_clock;
         const int H = cfg_.n_embd;
         const int HC = cfg_.hc_count;
-        pool_.begin_active();
+        begin_cpu_inference(pool_);
 
         // 1. Token embedding (via lazy pread() + EmbdRowCache -> -250 MiB RssFile) -> broadcast across HC streams
         read_tok_embd(token_id, buf_emb_.data());
@@ -980,6 +1267,7 @@ public:
         if (compute_logits) {
             compute_lm_head(last_hidden_.data(), logits_.data());
         }
+        logits_current_ = compute_logits;
         prof_.lm_head_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_h).count();
         prof_.tokens += 1;
         pos_ += 1;
@@ -990,6 +1278,7 @@ public:
     void step_batch(const int32_t * tokens, int n_tokens, int logits_from = -1, bool save_all_res_hc = false) {
         if (n_tokens <= 0) return;
         if (logits_from < 0) logits_from = n_tokens - 1;
+        if (spec_recording_) spec_logits_from_ = logits_from;
         if (n_tokens == 1 && !spec_recording_) {
             step(tokens[0], logits_from == 0);
             if (batch_logits_.size() < 1) batch_logits_.resize(1);
@@ -1016,7 +1305,7 @@ public:
         // During speculative verification, never split across chunks so spec_rec_* covers all n_tokens cleanly!
         const int CHUNK = spec_recording_ ? n_tokens : ((adreno_uma_count_ > 0) ? 64 : 32);
         ba_.ensure(std::min(n_tokens, CHUNK), cfg_, pool_.n_threads());
-        pool_.begin_active();
+        begin_cpu_inference(pool_);
 
         if (batch_logits_.size() < static_cast<size_t>(n_tokens)) batch_logits_.resize(static_cast<size_t>(n_tokens));
         if (batch_hidden_.size() < static_cast<size_t>(n_tokens)) batch_hidden_.resize(static_cast<size_t>(n_tokens));
@@ -1123,52 +1412,305 @@ public:
             ba_.head_h_batch.clear();
             for (int t = 0; t < B; ++t) {
                 const int gpos = b0 + t;
-                if (save_all_res_hc || gpos >= logits_from || gpos == n_tokens - 1) {
+                if (spec_recording_ || save_all_res_hc || gpos >= logits_from || gpos == n_tokens - 1) {
                     batch_res_hc_[gpos].resize(HC_DIM);
                     std::memcpy(batch_res_hc_[gpos].data(), res_b + static_cast<size_t>(t) * HC_DIM, HC_DIM * sizeof(float));
                 }
-                if (gpos >= logits_from || gpos == n_tokens - 1) {
-                    if (gpos == n_tokens - 1) {
-                        std::memcpy(res_hc_.data(), res_b + static_cast<size_t>(t) * HC_DIM, HC_DIM * sizeof(float));
-                    }
+                if (spec_recording_ || gpos >= logits_from || gpos == n_tokens - 1) {
+                    auto & hidden = batch_hidden_[gpos];
+                    hidden.resize(last_hidden_.size());
                     run_hc_mix(res_b + static_cast<size_t>(t) * HC_DIM, hc_head_norm_, nullptr, hc_head_down_,
-                               nullptr, hc_head_up_, last_hidden_.data(), nullptr);
-                    batch_hidden_[gpos].resize(last_hidden_.size());
-                    std::memcpy(batch_hidden_[gpos].data(), last_hidden_.data(), last_hidden_.size() * sizeof(float));
+                               nullptr, hc_head_up_, hidden.data(), nullptr);
+                    if (!spec_recording_ && gpos == n_tokens - 1) {
+                        res_hc_ = batch_res_hc_[gpos];
+                        last_hidden_ = hidden;
+                    }
                     if (gpos >= logits_from) {
                         ba_.logit_gpos.push_back(gpos);
-                        ba_.head_h_batch.insert(ba_.head_h_batch.end(), last_hidden_.begin(), last_hidden_.end());
+                        ba_.head_h_batch.insert(ba_.head_h_batch.end(), hidden.begin(), hidden.end());
                     }
                 }
             }
             if (!ba_.logit_gpos.empty()) {
                 const int nb_l = static_cast<int>(ba_.logit_gpos.size());
                 if (nb_l == 1) {
-                    compute_lm_head(ba_.head_h_batch.data(), logits_.data());
                     auto & dst = batch_logits_[ba_.logit_gpos[0]];
                     dst.resize(logits_.size());
-                    std::memcpy(dst.data(), logits_.data(), logits_.size() * sizeof(float));
+                    compute_lm_head(ba_.head_h_batch.data(), dst.data());
                 } else {
                     for (int gpos : ba_.logit_gpos) batch_logits_[gpos].resize(cfg_.n_vocab);
                     ba_.y_ptrs.resize(nb_l);
                     for (int i = 0; i < nb_l; ++i) ba_.y_ptrs[i] = batch_logits_[ba_.logit_gpos[i]].data();
                     compute_lm_head_batch(nb_l, ba_.head_h_batch.data(), ba_.y_ptrs.data(),
                                           (spec_tree_mode_ && nb_l == B) ? (tokens + b0) : nullptr);
-                    std::memcpy(logits_.data(), batch_logits_[ba_.logit_gpos.back()].data(), logits_.size() * sizeof(float));
                 }
             }
             pos_ += B;
+        }
+        if (!spec_recording_) {
+            copy_batch_tap(n_tokens - 1);
+            logits_current_ = logits_from < n_tokens;
+            if (logits_current_) logits_ = batch_logits_[n_tokens - 1];
         }
         pool_.end_active();
     }
 
 private:
+    struct CloseSlotFile {
+        void operator()(FILE * fp) const { std::fclose(fp); }
+    };
+    using SlotFile = std::unique_ptr<FILE, CloseSlotFile>;
+    static constexpr uint32_t kSlotK8V4 = 1u << 0;
+    static constexpr uint32_t kSlotPle = 1u << 1;
+    static constexpr uint32_t kSlotFp16State = 1u << 2;
+    static constexpr uint32_t kSlotDf2 = 1u << 3;
+    static constexpr uint32_t kSlotSuffix = 1u << 4;
+    static constexpr uint32_t kSlotTap = 1u << 5;
+    static constexpr uint32_t kSlotLogits = 1u << 6;
+    static constexpr uint32_t kSlotTrunkFlags = kSlotK8V4 | kSlotPle | kSlotFp16State;
+    static constexpr uint32_t kSlotV1Flags = kSlotTrunkFlags | kSlotDf2 | kSlotSuffix | kSlotTap;
+
+    uint32_t slot_trunk_flags() const {
+        return (opts_.kv_k8v4 ? kSlotK8V4 : 0) | (cfg_.has_ple ? kSlotPle : 0) |
+               (sizeof(SsmElem) == 2 ? kSlotFp16State : 0);
+    }
+
+    uint64_t slot_signature() const {
+        uint64_t h = model_signature();
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(cfg_.n_expert_used);
+        mix(cfg_.hadamard_moe_mask);
+        mix(opts_.attn_quest_budget);
+        mix(opts_.moe_k_min);
+        mix(opts_.moe_spec_budget);
+        mix(std::bit_cast<uint32_t>(opts_.moe_drop_thresh));
+        mix(std::bit_cast<uint32_t>(opts_.hot_head_tau));
+        mix(BpeTokenizer::parse_codec_mask(opts_.codec_spec));
+        mix(router_fp16_);
+        return h;
+    }
+
+    uint32_t slot_drafter_signature() const {
+        uint32_t h = attached_df2_->context_signature();
+        auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+        mix(df2_tap_block_input_);
+        for (int slot : df2_tap_slot_) mix(static_cast<uint32_t>(slot));
+        return h ? h : 1u;
+    }
+
+    bool can_save_slot(const std::vector<int32_t> & tokens) const {
+        return !spec_recording_ && pos_ >= 0 && pos_ <= opts_.max_ctx &&
+               tokens.size() == static_cast<size_t>(pos_) && tokens == tok_history_;
+    }
+
+    Qwen4SlotHeader make_slot_header(const std::vector<int32_t> & tokens) const {
+        Qwen4SlotHeader h {};
+        std::memcpy(h.magic, "Q4SLOT02", 8);
+        h.version = 2;
+        h.flags = slot_trunk_flags();
+        if (attached_df2_ && attached_df2_->loaded() && attached_df2_->ring_hi() == pos_) {
+            h.flags |= kSlotDf2;
+            h.df2_sig = slot_drafter_signature();
+        }
+        if (attached_suffix_) h.flags |= kSlotSuffix;
+        if (!last_tap_.empty()) h.flags |= kSlotTap;
+        if (logits_current_) h.flags |= kSlotLogits;
+        h.model_sig = slot_signature();
+        h.prefix_hash = hash_token_prefix(tokens);
+        h.n_tokens = static_cast<uint32_t>(tokens.size());
+        h.pos = static_cast<uint32_t>(pos_);
+        h.tok_hist_len = static_cast<uint32_t>(tok_history_.size());
+        h.n_layer = cfg_.n_layer;
+        h.n_embd = cfg_.n_embd;
+        h.n_head_kv = cfg_.n_head_kv;
+        h.n_head_dim = cfg_.n_head_dim;
+        h.n_full_attn = static_cast<uint32_t>(kv_caches_.size());
+        h.n_recr = h.n_layer - h.n_full_attn;
+        h.ssm_conv_k = cfg_.ssm_conv_k;
+        h.ssm_d_state = cfg_.ssm_d_state;
+        h.ssm_n_group = cfg_.ssm_n_group;
+        h.ssm_dt_rank = cfg_.ssm_dt_rank;
+        h.ple_hist_pos = static_cast<uint32_t>(ple_hist_pos_);
+        h.ple_conv_len = static_cast<uint32_t>(ple_conv_hist_.size());
+        h.suffix_last_acc = suffix_last_acc_;
+        h.df2_tap_len = static_cast<uint32_t>(last_tap_.size());
+        return h;
+    }
+
+    static bool slot_version_valid(const Qwen4SlotHeader & h) {
+        return (h.version == 1 && std::memcmp(h.magic, "Q4SLOT01", 8) == 0) ||
+               (h.version == 2 && std::memcmp(h.magic, "Q4SLOT02", 8) == 0);
+    }
+
+    bool valid_slot_header(const Qwen4SlotHeader & h) const {
+        if (!slot_version_valid(h)) return false;
+        const bool legacy = h.version == 1;
+        const uint32_t max_tap_len = static_cast<uint32_t>(cfg_.n_layer) * static_cast<uint32_t>(cfg_.n_embd);
+        return h.model_sig == (legacy ? model_signature() : slot_signature()) &&
+               (h.flags & ~(legacy ? kSlotV1Flags : (kSlotV1Flags | kSlotLogits))) == 0 &&
+               (h.flags & kSlotTrunkFlags) == slot_trunk_flags() &&
+               (legacy || ((h.df2_sig != 0) == ((h.flags & kSlotDf2) != 0))) &&
+               h.pos <= static_cast<uint32_t>(opts_.max_ctx) && h.n_tokens == h.pos && h.tok_hist_len == h.pos &&
+               h.n_layer == static_cast<uint32_t>(cfg_.n_layer) && h.n_embd == static_cast<uint32_t>(cfg_.n_embd) &&
+               h.n_head_kv == static_cast<uint32_t>(cfg_.n_head_kv) && h.n_head_dim == static_cast<uint32_t>(cfg_.n_head_dim) &&
+               h.n_full_attn == kv_caches_.size() && h.n_recr == h.n_layer - h.n_full_attn &&
+               h.ssm_conv_k == static_cast<uint32_t>(cfg_.ssm_conv_k) && h.ssm_d_state == static_cast<uint32_t>(cfg_.ssm_d_state) &&
+               h.ssm_n_group == static_cast<uint32_t>(cfg_.ssm_n_group) && h.ssm_dt_rank == static_cast<uint32_t>(cfg_.ssm_dt_rank) &&
+               h.ple_hist_pos == (cfg_.has_ple ? h.pos : 0) && h.ple_conv_len == ple_conv_hist_.size() &&
+               h.suffix_last_acc >= 0 && h.suffix_last_acc <= 63 &&
+               h.df2_tap_len <= max_tap_len && h.df2_tap_len % cfg_.n_embd == 0 &&
+               ((h.flags & kSlotTap) != 0) == (h.df2_tap_len != 0);
+    }
+
+    bool valid_slot_tokens(const Qwen4SlotSnapshot & snap) const {
+        return snap.tokens.size() == snap.hdr.n_tokens && snap.tok_history == snap.tokens &&
+               hash_token_prefix(snap.tokens) == snap.hdr.prefix_hash &&
+               std::all_of(snap.tokens.begin(), snap.tokens.end(), [&](int32_t t) {
+                   return t >= 0 && t < cfg_.n_vocab;
+               });
+    }
+
+    const Qwen4Dflash2Drafter * slot_df2_target(const Qwen4SlotHeader & h) const {
+        return attached_df2_ && attached_df2_->loaded() &&
+               (h.version == 1 || h.df2_sig == slot_drafter_signature()) ? attached_df2_ : nullptr;
+    }
+
+    bool valid_slot_df2(const Qwen4SlotSnapshot & snap) const {
+        if (snap.df2_state.ring_hi < 0 || static_cast<uint32_t>(snap.df2_state.ring_hi) > snap.hdr.pos) return false;
+        const auto * df2 = slot_df2_target(snap.hdr);
+        return !df2 || df2->valid_state_mem(snap.df2_state);
+    }
+
+    template <typename Fn>
+    static bool visit_slot_vectors(const Qwen4ExpEngine & engine, const Qwen4SlotHeader & h, Fn fn) {
+        if (!fn(engine.tok_history_, h.tok_hist_len) || !fn(engine.res_hc_, engine.res_hc_.size()) ||
+            !fn(engine.last_hidden_, engine.last_hidden_.size()) || !fn(engine.logits_, engine.logits_.size()) ||
+            !fn(engine.last_tap_, h.df2_tap_len)) return false;
+        for (int l = 0; l < engine.cfg_.n_layer; ++l) {
+            if (!fn(engine.ssm_conv_state_[l], engine.ssm_conv_state_[l].size()) ||
+                !fn(engine.ssm_state_[l], engine.ssm_state_[l].size())) return false;
+        }
+        if (!fn(engine.ple_conv_hist_, h.ple_conv_len)) return false;
+        for (const auto & kv : engine.kv_caches_) {
+            const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
+            if (!fn(kv.k, count) || !(kv.v_q4 ? fn(kv.v4, count) : fn(kv.v, count))) return false;
+        }
+        return true;
+    }
+
+    uint64_t slot_trunk_bytes(const Qwen4SlotHeader & h) const {
+        uint64_t bytes = sizeof(h) + static_cast<uint64_t>(h.n_tokens) * sizeof(int32_t);
+        visit_slot_vectors(*this, h, [&](const auto & v, size_t count) {
+            bytes += static_cast<uint64_t>(count) * sizeof(v[0]);
+            return true;
+        });
+        return bytes;
+    }
+
+    template <typename Read>
+    bool read_slot_vectors(Qwen4SlotSnapshot & snap, Read read) const {
+        const auto & h = snap.hdr;
+        if (!read(snap.tok_history, h.tok_hist_len) || !read(snap.res_hc, res_hc_.size()) ||
+            !read(snap.last_hidden, last_hidden_.size()) || !read(snap.logits, logits_.size()) ||
+            !read(snap.last_tap, h.df2_tap_len)) return false;
+        snap.ssm_conv_state.resize(cfg_.n_layer);
+        snap.ssm_state.resize(cfg_.n_layer);
+        for (int l = 0; l < cfg_.n_layer; ++l) {
+            if (!read(snap.ssm_conv_state[l], ssm_conv_state_[l].size()) ||
+                !read(snap.ssm_state[l], ssm_state_[l].size())) return false;
+        }
+        if (!read(snap.ple_conv_hist, h.ple_conv_len)) return false;
+        snap.kv_k.resize(kv_caches_.size());
+        snap.kv_v.resize(kv_caches_.size());
+        snap.kv_v4.resize(kv_caches_.size());
+        for (size_t i = 0; i < kv_caches_.size(); ++i) {
+            const auto & kv = kv_caches_[i];
+            const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
+            if (!read(snap.kv_k[i], count) || !(kv.v_q4 ? read(snap.kv_v4[i], count) : read(snap.kv_v[i], count))) return false;
+        }
+        return true;
+    }
+
+    void install_slot(const Qwen4SlotSnapshot & snap, std::vector<int32_t> & tokens) {
+        const auto & h = snap.hdr;
+        const auto * df2 = snap.has_df2 ? slot_df2_target(h) : nullptr;
+        const bool restore_df2 = df2 && snap.df2_state.ring_hi == static_cast<int>(h.pos);
+        const bool rebuild_e3 = attached_e3_ && attached_e3_->loaded();
+        const bool rebuild_mtp = attached_mtp_ && attached_mtp_->loaded();
+        const bool replay = (rebuild_e3 || rebuild_mtp) && h.pos != 0;
+        if (replay) {
+            // Slots contain trunk state and optional DFlash2 KV. Other draft KVs need prefill pairs.
+            // Replay the verified prefix to reconstruct them before installing the exact saved trunk.
+            reset_state();
+            for (int pos = 0; pos < static_cast<int>(h.pos); pos += 32) {
+                const int chunk = std::min(32, static_cast<int>(h.pos) - pos);
+                step_batch(snap.tokens.data() + pos, chunk, chunk, rebuild_mtp);
+                if (rebuild_e3) attached_e3_->commit_accepted(batch_taps_.data(), snap.tokens.data() + pos, chunk);
+                if (rebuild_mtp) {
+                    for (int j = 0; j < chunk && pos + j + 1 < static_cast<int>(h.pos); ++j) {
+                        attached_mtp_->step(snap.tokens[pos + j + 1], batch_res_hc_[j].data(), pos + j, false);
+                    }
+                }
+            }
+        } else {
+            if (attached_e3_) attached_e3_->reset();
+            if (attached_mtp_) attached_mtp_->reset();
+        }
+        if (attached_df2_ && attached_df2_->loaded()) {
+            if (restore_df2) attached_df2_->restore_state_mem(snap.df2_state);
+            else attached_df2_->reset();
+        }
+        pos_ = static_cast<int>(h.pos);
+        spec_recording_ = false;
+        spec_tree_mode_ = false;
+        ple_hist_pos_ = static_cast<int>(h.ple_hist_pos);
+        tok_history_ = snap.tok_history;
+        res_hc_ = snap.res_hc;
+        last_hidden_ = snap.last_hidden;
+        logits_ = snap.logits;
+        logits_current_ = h.version == 1 || (h.flags & kSlotLogits);
+        if (!replay) {
+            if (snap.last_tap.size() == last_tap_.size()) last_tap_ = snap.last_tap;
+            else std::fill(last_tap_.begin(), last_tap_.end(), 0.0f);
+        }
+        ssm_conv_state_ = snap.ssm_conv_state;
+        ssm_state_ = snap.ssm_state;
+        ple_conv_hist_ = snap.ple_conv_hist;
+        for (size_t i = 0; i < kv_caches_.size(); ++i) {
+            auto & kv = kv_caches_[i];
+            std::copy(snap.kv_k[i].begin(), snap.kv_k[i].end(), kv.k.begin());
+            if (kv.v_q4) std::copy(snap.kv_v4[i].begin(), snap.kv_v4[i].end(), kv.v4.begin());
+            else std::copy(snap.kv_v[i].begin(), snap.kv_v[i].end(), kv.v.begin());
+        }
+        if (!logits_current_ && h.pos != 0) {
+            begin_cpu_inference(pool_);
+            compute_lm_head(last_hidden_.data(), logits_.data());
+            pool_.end_active();
+            logits_current_ = true;
+        }
+        suffix_last_acc_ = h.suffix_last_acc;
+        if (attached_suffix_) {
+            attached_suffix_->reset();
+            attached_suffix_->sync(tok_history_);
+            attached_suffix_->note_accept(suffix_last_acc_);
+        }
+        tokens = snap.tokens;
+    }
+
+    void copy_batch_tap(int row) {
+        if (!last_tap_.empty()) {
+            const auto begin = batch_taps_.begin() + static_cast<size_t>(row) * last_tap_.size();
+            std::copy_n(begin, last_tap_.size(), last_tap_.begin());
+        }
+    }
+
     const GgufFile & gguf_;
     ThreadPool & pool_;
     EngineOptions opts_;
     Qwen4ExpConfig cfg_;
     StepProfile prof_;
     int pos_ = 0;
+    bool logits_current_ = false;
 
     const TensorInfo * tok_embd_ = nullptr;
     const TensorInfo * output_ = nullptr;
@@ -1230,12 +1772,7 @@ private:
     std::vector<int> full_attn_idx_; // maps layer l -> 0..9 full-attn KV slot
 
     // Recurrent states (30 linear layers)
-    // Wave 9: Native ARMv8.2 FP16 DeltaNet state (60 MiB -> 30 MiB, 32 KB/head fits 100% in L1D 64 KB, 2x less BW!)
-#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    using SsmElem = __fp16;
-#else
-    using SsmElem = float;
-#endif
+
     std::vector<std::vector<float>> ssm_conv_state_;   // [30][conv_k-1, c_dim]
     std::vector<std::vector<SsmElem>> ssm_state_;      // [30][nv, dv, dv] transposed S[j][i]
     std::vector<float> ple_conv_hist_;                 // [ple_hist, hc_dim] ring buffer
@@ -1275,47 +1812,96 @@ private:
     };
     std::vector<KvCacheQ8> kv_caches_;
 
-    // Wave 8: Direct-Mapped RAM Row Cache for Lazy Flash PLE Table (85-95% hits -> 0 flash syscalls!)
+    // 4-Way Set-Associative LFU/Aging RAM Row Cache for Lazy Flash PLE Table
+    // Supports lightweight 16 MiB default (12 GB) up to 256/512 MiB hot resident table (16 GB)!
     struct PleRowCache {
         static constexpr uint64_t kEmpty = ~0ull;
-        struct Slot {
-            uint64_t row = kEmpty;
-            uint8_t data[72]; // holds Q2_0 (36B) or Q4_0 (72B) PLE row
+        static constexpr int kWays = 4;
+        struct Set {
+            uint64_t rows[kWays] = {kEmpty, kEmpty, kEmpty, kEmpty};
+            uint16_t score[kWays] = {0, 0, 0, 0};
+            uint8_t data[kWays][72]; // holds Q2_0 (36B) or Q4_0 (72B) PLE row
         };
-        std::vector<Slot> slots;
+        std::vector<Set> sets;
         uint64_t mask = 0;
         size_t row_bytes = 0;
+        uint64_t hits_ = 0;
+        uint64_t misses_ = 0;
+
         void init(int mib, size_t rb) {
             row_bytes = rb;
-            if (mib <= 0 || rb == 0 || rb > sizeof(Slot::data)) {
-                slots.clear(); mask = 0; return;
+            hits_ = 0;
+            misses_ = 0;
+            if (mib <= 0 || rb == 0 || rb > sizeof(Set::data[0])) {
+                std::vector<Set>().swap(sets);
+                mask = 0;
+                return;
             }
             const size_t budget = static_cast<size_t>(mib) * 1048576ull;
-            size_t n = 1024;
-            while (n * 2 * sizeof(Slot) <= budget) n <<= 1;
-            slots.assign(n, Slot{});
+            size_t n = 256;
+            while (n * 2 * sizeof(Set) <= budget) n <<= 1;
+            sets.assign(n, Set{});
             mask = static_cast<uint64_t>(n - 1);
         }
-        bool enabled() const { return !slots.empty(); }
+        bool enabled() const { return !sets.empty(); }
         static inline uint64_t mix(uint64_t r) {
             r ^= r >> 33; r *= 0xff51afd7ed558ccdull; r ^= r >> 33;
             return r;
         }
-        bool lookup(uint64_t row, uint8_t * dst) const {
-            if (slots.empty()) return false;
-            const Slot & s = slots[mix(row) & mask];
-            if (s.row != row) return false;
-            std::memcpy(dst, s.data, row_bytes);
-            return true;
+        bool lookup(uint64_t row, uint8_t * dst) {
+            if (sets.empty()) { ++misses_; return false; }
+            Set & s = sets[mix(row) & mask];
+            for (int w = 0; w < kWays; ++w) {
+                if (s.rows[w] == row) {
+                    if (s.score[w] < 65535u) ++s.score[w];
+                    ++hits_;
+                    std::memcpy(dst, s.data[w], row_bytes);
+                    return true;
+                }
+            }
+            ++misses_;
+            return false;
         }
         void insert(uint64_t row, const uint8_t * src) {
-            if (slots.empty()) return;
-            Slot & s = slots[mix(row) & mask];
-            s.row = row;
-            std::memcpy(s.data, src, row_bytes);
+            if (sets.empty()) return;
+            Set & s = sets[mix(row) & mask];
+            int victim = 0;
+            uint16_t min_sc = 65535u;
+            for (int w = 0; w < kWays; ++w) {
+                if (s.rows[w] == row) {
+                    if (s.score[w] < 65535u) ++s.score[w];
+                    std::memcpy(s.data[w], src, row_bytes);
+                    return;
+                }
+                if (s.rows[w] == kEmpty) {
+                    s.rows[w] = row;
+                    s.score[w] = 1;
+                    std::memcpy(s.data[w], src, row_bytes);
+                    return;
+                }
+                if (s.score[w] < min_sc) {
+                    min_sc = s.score[w];
+                    victim = w;
+                }
+            }
+            // Gentle aging on eviction so newly hot 3-grams can promote cleanly
+            if (min_sc > 1) {
+                for (int w = 0; w < kWays; ++w) s.score[w] = static_cast<uint16_t>(s.score[w] >> 1);
+            }
+            s.rows[victim] = row;
+            s.score[victim] = 1;
+            std::memcpy(s.data[victim], src, row_bytes);
         }
     };
     PleRowCache ple_cache_;
+    bool router_fp16_ = false;
+    bool madv_hugepage_ = false;
+    std::vector<std::vector<uint16_t>> router_w_fp16_;
+    Qwen4Dflash2Drafter * attached_df2_ = nullptr;
+    SuffixDrafterV5 * attached_suffix_ = nullptr;
+    Qwen4Eagle3Drafter * attached_e3_ = nullptr;
+    Qwen4MtpDrafter * attached_mtp_ = nullptr;
+    int suffix_last_acc_ = 0;
 
     // Wave 8: Zero-Malloc Persistent Batch Arena (eliminates >400 std::vector heap allocs per verify/prefill!)
     struct BatchArena {
@@ -1483,7 +2069,7 @@ private:
     // Zero-60MB-Copy Speculative verification recording state (NO 60 MiB spec_ssm_state_ duplicate!)
     bool spec_recording_ = false;
     bool spec_tree_mode_ = false;
-    int spec_B_ = 0, spec_pos_ = 0, spec_ple_hist_pos_ = 0, tree_peak_slots_ = 1;
+    int spec_B_ = 0, spec_pos_ = 0, spec_ple_hist_pos_ = 0, spec_logits_from_ = 0, tree_peak_slots_ = 1;
     size_t spec_tok_len_ = 0;
     std::vector<int> tree_parent_, tree_depth_, tree_child_cnt_, tree_anc_len_, tree_anc_list_;
     std::vector<int32_t> spec_tree_tokens_;
@@ -1541,7 +2127,7 @@ private:
         prepacked_q4_active_ = !packed_q4_.empty();
         // If user also explicitly asked to pack lm_head (and hot_head didn't disable it), pack output.weight too
         if (opts_.pack_dense && opts_.pack_lm_head && output_ && output_->type == TensorType::Q4_0) {
-            pool_.begin_active();
+            begin_cpu_inference(pool_);
             pack_one_q4(output_, false);
             pool_.end_active();
         }
@@ -1686,7 +2272,7 @@ private:
 
         if (opts_.use_adreno_prefill) vk_.init();
         packed_q4_.reserve(list.size() * 2);
-        pool_.begin_active();
+        begin_cpu_inference(pool_);
         for (const auto & item : list) pack_one_q4(item.first, item.second);
         pool_.end_active();
     }
@@ -1946,9 +2532,14 @@ private:
         exp_tu_.assign(K, std::vector<float>(MI));
         exp_tmid_.assign(K, std::vector<float>(MI));
         exp_mq8_.assign(K, std::vector<BlockQ8_0>(MI / 32 + 2));
-        exp_mq8k_.assign(K, std::vector<BlockQ8_K>(MI / 256 + 2));
-        exp_mpre_.assign(K, std::vector<PreQ8_0_64>(MI / 64 + 2));
-        exp_mtmac_.assign(K, std::vector<TmacLut64>(MI / 64 + 2));
+        exp_mq8k_.resize(K);
+        exp_mpre_.resize(K);
+        exp_mtmac_.resize(K);
+        for (int k = 0; k < K; ++k) {
+            exp_mq8k_[k].resize(MI / 256 + 2);
+            exp_mpre_[k].resize(MI / 64 + 2);
+            exp_mtmac_[k].resize(MI / 64 + 2);
+        }
         sh_gate_.resize(cfg_.n_ff_shexp);
         sh_up_.resize(cfg_.n_ff_shexp);
         sh_out_.resize(H);
@@ -3979,8 +4570,7 @@ private:
         const int H = cfg_.n_embd;
         const int E = cfg_.n_expert;
         const int K = cfg_.n_expert_used;
-        matvec_rows(tly.ffn_gate_inp->type, tly.ffn_gate_inp->data, tly.ffn_gate_inp->row_bytes(), H,
-                    0, E, x, nullptr, nullptr, pf_logits_.data());
+        route_rows(tgt_l, *tly.ffn_gate_inp, H, 0, E, x, pf_logits_.data());
         int pf_eids[16];
         const int n_pf = std::min(K, 16);
         for (int k = 0; k < n_pf; ++k) {
@@ -3993,6 +4583,15 @@ private:
             pf_logits_[best] = -1e30f;
         }
         exp_cache_.prefetch_async_batch(tgt_l, pf_eids, n_pf);
+    }
+
+    void route_rows(int l, const TensorInfo & w, int cols, int r0, int r1,
+                    const float * x, float * dst) const {
+        if (router_fp16_) {
+            matvec_f16_f32(router_w_fp16_[l].data(), cols, r0, r1, x, dst);
+        } else {
+            matvec_rows(w.type, w.data, w.row_bytes(), cols, r0, r1, x, nullptr, nullptr, dst);
+        }
     }
 
     // Ultra-Fast Wave 12 MoE + Fused Shared Expert:
@@ -4009,13 +4608,9 @@ private:
 
         auto tr0 = Clock::now();
         // Parallel Router (F32 [E, H] -> 6-core parallel instead of Core-0 bottleneck!)
-        {
-            const size_t r_rs = ly.ffn_gate_inp->row_bytes();
-            pool_.parallel_steal(E, 16, [&](int r0, int r1) {
-                matvec_rows(ly.ffn_gate_inp->type, ly.ffn_gate_inp->data, r_rs, H,
-                            r0, r1, x, nullptr, nullptr, router_logits_.data());
-            });
-        }
+        pool_.parallel_steal(E, 16, [&](int r0, int r1) {
+            route_rows(l, *ly.ffn_gate_inp, H, r0, r1, x, router_logits_.data());
+        });
         float max_l = *std::max_element(router_logits_.begin(), router_logits_.end());
         float sum_e = 0.0f;
         for (int e = 0; e < E; ++e) { router_logits_[e] = fast_exp_neg(router_logits_[e] - max_l); sum_e += router_logits_[e]; }
@@ -4360,7 +4955,6 @@ private:
         float top_w_all[68 * 16];
         int top_k_act[68];
         {
-            const size_t r_rs = ly.ffn_gate_inp->row_bytes();
             pool_.parallel_steal(B, 1, [&](int t0, int t1) {
                 std::vector<float> l_rlog(static_cast<size_t>(E));
                 std::vector<float> l_had;
@@ -4380,8 +4974,7 @@ private:
                         if (gu_q2) prepare_q8_0_64(q8_t, all_pre + static_cast<size_t>(t) * (H / 64), H);
                     }
 
-                    matvec_rows(ly.ffn_gate_inp->type, ly.ffn_gate_inp->data, r_rs, H,
-                                0, E, x, nullptr, nullptr, l_rlog.data());
+                    route_rows(l, *ly.ffn_gate_inp, H, 0, E, x, l_rlog.data());
                     float mx = l_rlog[0];
                     for (int e = 1; e < E; ++e) if (l_rlog[e] > mx) mx = l_rlog[e];
                     float se = 0.0f;
