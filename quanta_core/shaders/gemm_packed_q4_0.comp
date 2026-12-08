@@ -1,71 +1,94 @@
 #version 450
+// Adreno 830 (3-slice, 12 MB shared L2) PackedQ4_0 GEMM compute shader.
+// ABI-compatible with kSpvGemmPackedQ4 (local_size_x=64, local_size_y=1, PC={M, NB, B}).
+// Uses workgroup shared memory to broadcast the 4-token X tile across all 64 row-groups
+// (64x reduction in global X loads), leaving Adreno 830's 12 MB L2 dedicated to TileQ4_0_4r weights.
 layout(local_size_x = 64, local_size_y = 1) in;
 layout(std430, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(std430, binding = 1) readonly buffer XBuf { vec4 x[]; };
 layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
 layout(push_constant) uniform PC { uint M; uint NB; uint B; } pc;
 
+// 4 tokens x 8 vec4 (32 floats per Q4_0 block) = 512 bytes per workgroup.
+shared vec4 sh_x[4][8];
+
 void main() {
-    uint rg = gl_GlobalInvocationID.x; // row group (4 rows: rg*4 .. rg*4+3)
-    uint tb = gl_GlobalInvocationID.y * 4u; // 4 tokens: tb .. tb+3
-    if (rg * 4u >= pc.M || tb >= pc.B) return;
+    uint lid = gl_LocalInvocationID.x;   // 0..63
+    uint rg  = gl_GlobalInvocationID.x;  // row group (4 rows: rg*4 .. rg*4+3)
+    uint tb  = gl_GlobalInvocationID.y * 4u; // 4 tokens: tb .. tb+3
+    bool active_lane = (rg * 4u < pc.M) && (tb < pc.B);
 
     uint k4 = pc.NB * 8u; // K / 4 (vec4 stride per token)
-    uint t0 = tb;
-    uint t1 = min(tb + 1u, pc.B - 1u);
-    uint t2 = min(tb + 2u, pc.B - 1u);
-    uint t3 = min(tb + 3u, pc.B - 1u);
+    uint b_last = (pc.B > 0u) ? (pc.B - 1u) : 0u;
+    uint t0 = min(tb,      b_last);
+    uint t1 = min(tb + 1u, b_last);
+    uint t2 = min(tb + 2u, b_last);
+    uint t3 = min(tb + 3u, b_last);
 
     vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
     uint w_base = rg * pc.NB * 18u;
 
     for (uint ib = 0u; ib < pc.NB; ++ib) {
-        uint bp = w_base + ib * 18u;
-        vec2 d01 = unpackHalf2x16(w[bp + 0u]);
-        vec2 d23 = unpackHalf2x16(w[bp + 1u]);
-        vec4 vd = vec4(d01.x, d01.y, d23.x, d23.y);
-
-        uint xoff = ib * 8u;
-        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
-
-        for (uint g = 0u; g < 4u; ++g) {
-            vec4 xl0 = x[t0 * k4 + xoff + g];
-            vec4 xh0 = x[t0 * k4 + xoff + g + 4u];
-            vec4 xl1 = x[t1 * k4 + xoff + g];
-            vec4 xh1 = x[t1 * k4 + xoff + g + 4u];
-            vec4 xl2 = x[t2 * k4 + xoff + g];
-            vec4 xh2 = x[t2 * k4 + xoff + g + 4u];
-            vec4 xl3 = x[t3 * k4 + xoff + g];
-            vec4 xh3 = x[t3 * k4 + xoff + g + 4u];
-
-            // 4 rows packed at offsets +2, +6, +10, +14 uints
-            for (uint r = 0u; r < 4u; ++r) {
-                uint q = w[bp + 2u + r * 4u + g];
-                vec4 ql = vec4(float(int((q >>  0u) & 0xFu) - 8),
-                               float(int((q >>  8u) & 0xFu) - 8),
-                               float(int((q >> 16u) & 0xFu) - 8),
-                               float(int((q >> 24u) & 0xFu) - 8));
-                vec4 qh = vec4(float(int((q >>  4u) & 0xFu) - 8),
-                               float(int((q >> 12u) & 0xFu) - 8),
-                               float(int((q >> 20u) & 0xFu) - 8),
-                               float(int((q >> 28u) & 0xFu) - 8));
-                a0[r] += dot(ql, xl0) + dot(qh, xh0);
-                a1[r] += dot(ql, xl1) + dot(qh, xh1);
-                a2[r] += dot(ql, xl2) + dot(qh, xh2);
-                a3[r] += dot(ql, xl3) + dot(qh, xh3);
-            }
+        // Cooperative load: first 32 lanes load 4 tokens x 8 vec4 into shared memory.
+        // All 64 lanes stay in uniform control flow for barrier().
+        if (lid < 32u) {
+            uint tok_idx = lid >> 3u;   // 0..3
+            uint vec_idx = lid & 7u;    // 0..7
+            uint t_glob = (tok_idx == 0u) ? t0 : ((tok_idx == 1u) ? t1 : ((tok_idx == 2u) ? t2 : t3));
+            sh_x[tok_idx][vec_idx] = x[t_glob * k4 + ib * 8u + vec_idx];
         }
-        s0 = fma(a0, vd, s0);
-        s1 = fma(a1, vd, s1);
-        s2 = fma(a2, vd, s2);
-        s3 = fma(a3, vd, s3);
+        barrier();
+
+        if (active_lane) {
+            uint bp = w_base + ib * 18u;
+            vec2 d01 = unpackHalf2x16(w[bp + 0u]);
+            vec2 d23 = unpackHalf2x16(w[bp + 1u]);
+            vec4 vd = vec4(d01.x, d01.y, d23.x, d23.y);
+
+            vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+
+            for (uint g = 0u; g < 4u; ++g) {
+                vec4 xl0 = sh_x[0][g];
+                vec4 xh0 = sh_x[0][g + 4u];
+                vec4 xl1 = sh_x[1][g];
+                vec4 xh1 = sh_x[1][g + 4u];
+                vec4 xl2 = sh_x[2][g];
+                vec4 xh2 = sh_x[2][g + 4u];
+                vec4 xl3 = sh_x[3][g];
+                vec4 xh3 = sh_x[3][g + 4u];
+
+                // 4 rows packed at offsets +2, +6, +10, +14 uints
+                for (uint r = 0u; r < 4u; ++r) {
+                    uint q = w[bp + 2u + r * 4u + g];
+                    vec4 ql = vec4(float(int((q >>  0u) & 0xFu) - 8),
+                                   float(int((q >>  8u) & 0xFu) - 8),
+                                   float(int((q >> 16u) & 0xFu) - 8),
+                                   float(int((q >> 24u) & 0xFu) - 8));
+                    vec4 qh = vec4(float(int((q >>  4u) & 0xFu) - 8),
+                                   float(int((q >> 12u) & 0xFu) - 8),
+                                   float(int((q >> 20u) & 0xFu) - 8),
+                                   float(int((q >> 28u) & 0xFu) - 8));
+                    a0[r] += dot(ql, xl0) + dot(qh, xh0);
+                    a1[r] += dot(ql, xl1) + dot(qh, xh1);
+                    a2[r] += dot(ql, xl2) + dot(qh, xh2);
+                    a3[r] += dot(ql, xl3) + dot(qh, xh3);
+                }
+            }
+            s0 = fma(a0, vd, s0);
+            s1 = fma(a1, vd, s1);
+            s2 = fma(a2, vd, s2);
+            s3 = fma(a3, vd, s3);
+        }
+        barrier();
     }
 
-    uint r0 = rg * 4u;
-    for (uint r = 0u; r < 4u && r0 + r < pc.M; ++r) {
-        y[t0 * pc.M + r0 + r] = s0[r];
-        if (tb + 1u < pc.B) y[t1 * pc.M + r0 + r] = s1[r];
-        if (tb + 2u < pc.B) y[t2 * pc.M + r0 + r] = s2[r];
-        if (tb + 3u < pc.B) y[t3 * pc.M + r0 + r] = s3[r];
+    if (active_lane) {
+        uint r0 = rg * 4u;
+        for (uint r = 0u; r < 4u && r0 + r < pc.M; ++r) {
+            y[t0 * pc.M + r0 + r] = s0[r];
+            if (tb + 1u < pc.B) y[t1 * pc.M + r0 + r] = s1[r];
+            if (tb + 2u < pc.B) y[t2 * pc.M + r0 + r] = s2[r];
+            if (tb + 3u < pc.B) y[t3 * pc.M + r0 + r] = s3[r];
+        }
     }
 }
