@@ -169,6 +169,18 @@ int main(int argc, char ** argv) {
         else if (a == "--no-pack-head") opts.pack_lm_head = false;
         else if (a == "--no-contig-dn") opts.contig_moe_down = false;
         else if (a == "--adreno-prefill") opts.use_adreno_prefill = true;
+        else if (a == "--vk-stream-prefill") opts.vk_stream_prefill = true;
+        else if (a == "--vk-pool-mb" || a.starts_with("--vk-pool-mb=")) {
+            std::string_view mb = "";
+            if (a != "--vk-pool-mb") mb = std::string_view(a).substr(sizeof("--vk-pool-mb=") - 1);
+            else if (i + 1 < argc) mb = argv[++i];
+            const auto [end, ec] = std::from_chars(mb.data(), mb.data() + mb.size(), opts.vk_pool_mb);
+            if (ec != std::errc{} || end != mb.data() + mb.size() || opts.vk_pool_mb < 1 ||
+                opts.vk_pool_mb > qc::adreno_cfg::kMaxVkPoolMb) {
+                std::fprintf(stderr, "--vk-pool-mb requires an integer from 1 to %d MiB.\n", qc::adreno_cfg::kMaxVkPoolMb);
+                return 1;
+            }
+        }
         else if (a == "--slot-save-path" && i + 1 < argc) slot_save_path = argv[++i];
         else if (a == "--kv-spill-dir" && i + 1 < argc) opts.kv_spill_dir = argv[++i];
         else if (a == "--kv-ram-hot" && i + 1 < argc) opts.kv_ram_hot_tokens = std::atoi(argv[++i]);
@@ -301,6 +313,8 @@ int main(int argc, char ** argv) {
                      "  Qwen4: --df2-vocab N --spec-suffix-bypass-len N --ple-cache-mb MiB --router-fp16\n"
                      "         --slot-save-path PATH (CLI file or HTTP slots directory)\n"
                      "         --streaming-prefetch | --no-streaming-prefetch\n"
+                     "         --vk-stream-prefill (opt in to Vulkan Q4_0 prefill, default off)\n"
+                     "         --vk-pool-mb MiB (Vulkan streaming pool cap, default 256, range 1-%d)\n"
                      "         --phase-sampler (opt-in for CLI decode and non-greedy HTTP chat)\n"
                      "         --think-budget N (thinking tokens, default %d, 0 = unlimited)\n"
                      "         --dump-expert-trace CSV (write cumulative routes on clean exit)\n"
@@ -309,6 +323,7 @@ int main(int argc, char ** argv) {
                      "         --proactive-moe-cpu CORE (Linux/Android I/O worker affinity, default -1 = auto)\n"
                      "         --proactive-moe-skip-thresh F (SmallTide skip threshold, default %.2f, 0 = disabled)\n"
                      "  Linux: --cpu-mask HEX|LIST --cpu-cluster perf-only|all --madv-hugepage\n",
+                     qc::adreno_cfg::kMaxVkPoolMb,
                      qc::PhaseSamplerConfig{}.think_budget_tokens,
                      tarkh::proactive::ProactiveEngineConfig{}.adaptive_skip_weight_thresh);
         return help ? 0 : 1;
