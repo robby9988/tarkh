@@ -186,6 +186,9 @@ int main(int argc, char ** argv) {
         else if (a == "--kv-ram-hot" && i + 1 < argc) opts.kv_ram_hot_tokens = std::atoi(argv[++i]);
         else if (a == "--kv-cold-q4") opts.kv_cold_q4 = true;
         else if (a == "--kv-k8v4") opts.kv_k8v4 = true;
+        else if (a == "--kv-nvfp4") opts.kv_nvfp4 = true;
+        else if (a == "--deltanet-fused-l2") opts.deltanet_fused_l2 = true;
+        else if (a == "--no-deltanet-fused-l2") opts.deltanet_fused_l2 = false;
         else if ((a == "--ple-cache-mib" || a == "--ple-cache-mb") && i + 1 < argc) opts.ple_cache_mib = std::atoi(argv[++i]);
         else if (a == "--madv-hugepage") madv_hugepage = true;
         else if (a == "--router-fp16") router_fp16 = true;
@@ -311,6 +314,8 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Usage: quanta_core --model <path.gguf> [--port P | --decode N] [--threads N] [--ctx N]\n");
         std::fprintf(stderr,
                      "  Qwen4: --df2-vocab N --spec-suffix-bypass-len N --ple-cache-mb MiB --router-fp16\n"
+                     "         --kv-k8v4 | --kv-nvfp4 (NVFP4 takes precedence)\n"
+                     "         --deltanet-fused-l2 | --no-deltanet-fused-l2 (opt-in, ARM64 FP16 and dk <= 128)\n"
                      "         --slot-save-path PATH (CLI file or HTTP slots directory)\n"
                      "         --streaming-prefetch | --no-streaming-prefetch\n"
                      "         --vk-stream-prefill (opt in to Vulkan Q4_0 prefill, default off)\n"
@@ -1168,12 +1173,13 @@ int main(int argc, char ** argv) {
             auto t1 = Clock::now();
             const int lookup_limit = srv_df2.loaded() && spec_suffix_bypass_len == 0 ? 0 : opts.lookup_max_t;
             double load_s = std::chrono::duration<double>(t1 - t0).count();
-            std::printf("quanta_core [qwen4exp] server loaded %s (%.2f GiB) in %.2fs | threads=%d | E=%d K=%d | ctx=%d | pin=%dM lru=%dM (%d slots) | PLE=%d (%dM) | embd=%dM | codec=%s | had=%u | k8v4=%d | E3=%d | DF2=%d (tree=%d) | MTP=%d | lookup=%d\n",
+            std::printf("quanta_core [qwen4exp] server loaded %s (%.2f GiB) in %.2fs | threads=%d | E=%d K=%d | ctx=%d | pin=%dM lru=%dM (%d slots) | PLE=%d (%dM) | embd=%dM | codec=%s | had=%u | k8v4=%d | nvfp4=%d | deltanet_l2=%d | E3=%d | DF2=%d (tree=%d) | MTP=%d | lookup=%d\n",
                         model_path.c_str(), gguf.file_size() / 1073741824.0, load_s,
                         pool.n_threads(), q4.config().n_expert, q4.config().n_expert_used, opts.max_ctx,
                         q4.dense_pinned_mib(), q4.expert_cache_mib(), q4.expert_cache_slots(),
                         q4.config().has_ple ? 1 : 0, opts.ple_cache_mib, q4.embd_cache_enabled() ? opts.embd_cache_mib : 0,
-                        q4.latin_active() ? opts.codec_spec.c_str() : "full", q4.config().hadamard_moe_mask, opts.kv_k8v4 ? 1 : 0,
+                        q4.latin_active() ? opts.codec_spec.c_str() : "full", q4.config().hadamard_moe_mask,
+                        opts.kv_k8v4 && !opts.kv_nvfp4, opts.kv_nvfp4, q4.deltanet_fused_l2_enabled(),
                         srv_e3.loaded() ? 1 : 0, srv_df2.loaded() ? 1 : 0, spec_tree ? 1 : 0, srv_mtp.loaded() ? 1 : 0, lookup_limit);
             std::fflush(stdout);
             q4.attach_spec_drafters(srv_df2.loaded() ? &srv_df2 : nullptr, nullptr,
@@ -1255,13 +1261,13 @@ int main(int argc, char ** argv) {
             std::printf("quanta_core [qwen4exp] loaded native MTP drafter %s in %.2fs (spec_k=%d, min_p=%.2f, draft_vocab=16384)\n",
                         draft_model_path.c_str(), mtp_s, spec_k, spec_min_p);
         }
-        std::printf("quanta_core [qwen4exp] loaded %s (%.2f GiB) in %.2fs | threads=%d | L=%d E=%d K=%d | ctx=%d | pin=%dM lru=%dM (%d slots) | PLE=%d (%dM) | embd=%dM | codec=%s | had=%u | k8v4=%d | lookup=%d | E3=%d | DF2=%d | prepack=%d pack_q4=%d | adreno=%d\n",
+        std::printf("quanta_core [qwen4exp] loaded %s (%.2f GiB) in %.2fs | threads=%d | L=%d E=%d K=%d | ctx=%d | pin=%dM lru=%dM (%d slots) | PLE=%d (%dM) | embd=%dM | codec=%s | had=%u | k8v4=%d | nvfp4=%d | deltanet_l2=%d | lookup=%d | E3=%d | DF2=%d | prepack=%d pack_q4=%d | adreno=%d\n",
                     model_path.c_str(), gguf.file_size() / 1073741824.0, load_s, pool.n_threads(),
                     q4.config().n_layer, q4.config().n_expert, q4.config().n_expert_used, opts.max_ctx,
                     q4.dense_pinned_mib(), q4.expert_cache_mib(), q4.expert_cache_slots(),
                     q4.config().has_ple ? 1 : 0, opts.ple_cache_mib, q4.embd_cache_enabled() ? opts.embd_cache_mib : 0,
                     q4.latin_active() ? opts.codec_spec.c_str() : "full", q4.config().hadamard_moe_mask,
-                    opts.kv_k8v4 ? 1 : 0, opts.lookup_max_t,
+                    opts.kv_k8v4 && !opts.kv_nvfp4, opts.kv_nvfp4, q4.deltanet_fused_l2_enabled(), opts.lookup_max_t,
                     e3.loaded() ? 1 : 0, df2.loaded() ? 1 : 0, q4.prepacked_q4() ? 1 : 0, q4.packed_q4_count(), q4.adreno_active() ? 1 : 0);
         std::fflush(stdout);
         qc::SuffixDrafterV5 suffix;
