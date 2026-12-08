@@ -448,8 +448,8 @@ public:
         const bool ext_host_ptr = has_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         if (ext_host_ptr) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 
-        bool ext_ahb = false;
 #if QC_HAS_ANDROID_AHB
+        bool ext_ahb = false;
         if (has_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
             ext_ahb = true;
             enabled_exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
