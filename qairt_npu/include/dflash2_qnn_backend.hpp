@@ -76,24 +76,25 @@ struct SharedMemBuffer {
 };
 
 // Persistent zero-copy I/O slab mapped across CPU and Hexagon HTP v79 SMMU.
-// Total static footprint (FP16 ring + FP16 I/O): ~10.6 MiB resident in one DMA-BUF/RPCMEM slab.
+// The exported ONNX interface uses float32 for all inputs and outputs.
+// The CorePlusSelector draft buffers take ~20.35 MiB before alignment.
 struct Dflash2ZeroCopyBindings {
     // Inputs to `dflash2_core_*` graph
-    SharedMemBuffer block_embeds; // [1, 8, 2048]            (~32 KB FP16)
-    SharedMemBuffer k_ring;       // [5, 2, 2064, 128]       (~5.28 MB FP16)
-    SharedMemBuffer v_ring;       // [5, 2, 2064, 128]       (~5.28 MB FP16)
-    SharedMemBuffer rope_cos;     // [1, 1, 8, 64]           (~1 KB FP16)
-    SharedMemBuffer rope_sin;     // [1, 1, 8, 64]           (~1 KB FP16)
-    SharedMemBuffer attn_mask;    // [1, 1, 8, 2072]         (~33 KB FP16, additive 0/-1e4)
+    SharedMemBuffer block_embeds; // [1, 8, 2048]      (64 KiB)
+    SharedMemBuffer k_ring;       // [5, 2, 2064, 128] (~10.08 MiB)
+    SharedMemBuffer v_ring;       // [5, 2, 2064, 128] (~10.08 MiB)
+    SharedMemBuffer rope_cos;     // [1, 1, 8, 64]     (2 KiB)
+    SharedMemBuffer rope_sin;     // [1, 1, 8, 64]     (2 KiB)
+    SharedMemBuffer attn_mask;    // [1, 1, 8, 2072]   (64.75 KiB, additive 0/-1e4)
 
     // Outputs from `dflash2_core_*` graph
-    SharedMemBuffer fn_draft;     // [1, 7, 2048]            (~28 KB FP16)
-    SharedMemBuffer hsel;         // [1, 7, 256]             (~3.5 KB FP16, CorePlusSelector)
+    SharedMemBuffer fn_draft;     // [1, 7, 2048]      (56 KiB)
+    SharedMemBuffer hsel;         // [1, 7, 256]       (7 KiB, CorePlusSelector)
 
-    // Optional `context_update` graph buffers (fixed chunk C=8)
-    SharedMemBuffer ctx_taps;     // [1, 8, 10240]           (~160 KB FP16)
-    SharedMemBuffer ctx_k_new;    // [5, 2, 8, 128]          (~20 KB FP16)
-    SharedMemBuffer ctx_v_new;    // [5, 2, 8, 128]          (~20 KB FP16)
+    // Optional `context_update` graph buffers (fixed chunk C=8, reuses RoPE buffers)
+    SharedMemBuffer ctx_taps;     // [1, 8, 10240]     (320 KiB)
+    SharedMemBuffer ctx_k_new;    // [5, 2, 8, 128]    (40 KiB)
+    SharedMemBuffer ctx_v_new;    // [5, 2, 8, 128]    (40 KiB)
 };
 
 // Fine-grained per-round latency breakdown for Ace 5 Pro acceptance gating (< 7.0 ms target).
@@ -151,10 +152,10 @@ public:
     //
     // Caller writes `block_embeds [8, 2048]` (anchor + 7 mask embeddings) or supplies
     // a pointer copied into `bindings().block_embeds.cpu_va`. Backend fills `rope_cos`,
-    // `rope_sin`, and `attn_mask` in-place in zero-copy memory, dispatches HTP v79,
-    // and exposes output pointers directly from `fn_draft` (and `hsel` in CorePlusSelector):
-    //   - `out_fn_draft`: [7, 2048] FP32/FP16 normalized hidden states for CPU Hot-32K LM Head
-    //   - `out_hsel`:     [7, 256]  optional selector hidden projection (nullptr in CoreOnly)
+    // `rope_sin`, and `attn_mask` in-place in zero-copy memory and dispatches HTP v79.
+    // For zero-copy outputs, pass the float32 pointers from the corresponding bindings.
+    // `out_fn_draft_7x2048` receives normalized hidden states for the CPU Hot-32K LM Head.
+    // `out_hsel_7x256` receives the selector hidden projection in CorePlusSelector.
     virtual bool draft_forward(
         const float * block_embeds_8x2048,
         int anchor_pos,

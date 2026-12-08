@@ -11,7 +11,7 @@
 | **层数与主干维度** | `L_ = 5` 层稠密 Qwen3 层，`H_ = 2048`，`NH_ = 16`，`NKV_ = 2`（GQA 8:1），`HD_ = 128`，`I_ = 6144`，`eps_ = 1e-6`，`rope_theta_ = 1e7` | 固定 `B = 8`（行 0 = `anchor_tok`，行 `1..7` = `mask_token_ 248077`），单轮输出 `kMaxDrafts = 7` |
 | **主模型隐态注入** | `taps_` 由 DF2P 头 `cfg taps ...` 动态解析；`fc.weight` 为 `[2048, 10240]`（即 **`n_taps = 5`**）→ `hidden_norm [2048]` → 逐层 `k_proj/v_proj` + `k_norm` + NeoX RoPE | 独立静态图 `dflash2_context_update`（固定 chunk `C = 8`）输出 `k_new/v_new [5, 2, 8, 128]`，由 Host 写入共享环状槽位，图内无 `ScatterND` |
 | **Dynamic 2-tap Grouped Conv** | 每层 2 组（`attention_conv` / `mlp_conv`）、共 4 次 `run_conv2`；`group_ = 16`，`G = 128`，`dyn_cols = 4 * G = 512`（`akp/mkp: [512, 2048]`），`base_a/base_m: [4, 2048]`；前置无残差，后置带残差加回 `h_buf_` | 用静态左零填充 `Concat([zeros(1,1,2048), x[:, :7, :]], dim=1)` + `Reshape [1, 8, 128, 16]` 广播乘加消除 `b > 0` 动态分支 |
-| **2048 环状 KV Cache** | 逻辑滑窗 `window_ = 2048`，**物理环槽 `kRing = 2064`**，FP16 占用 `5×2×2×2064×128×2 B ≈ 10.5 MiB`；注意力由「滑窗历史环 + 当前块 `B=8` 双向自注意力」拼接而成 | 显式静态输入 `k_ring/v_ring [5, 2, 2064, 128]` + 拼接当前块 `2064 + 8 = 2072` + 纯浮点加法掩码 `attn_mask [1, 1, 8, 2072]`（`0.0 / -1e4`，彻底杜绝 `Cast(BOOL->FLOAT)` `err 3110`） |
+| **2048 环状 KV Cache** | 逻辑滑窗 `window_ = 2048`，**物理环槽 `kRing = 2064`**，FP16 占用 `5×2×2×2064×128×2 B ≈ 10.08 MiB`。注意力由「滑窗历史环 + 当前块 `B=8` 双向自注意力」拼接而成 | FP32 静态输入 `k_ring/v_ring [5, 2, 2064, 128]` 共约 `20.16 MiB`。拼接当前块 `2064 + 8 = 2072`，加上浮点掩码 `attn_mask [1, 1, 8, 2072]`（`0.0 / -1e4`） |
 | **Rank-256 Selector 与词表头** | `final_norm` 后跳过行 0 取 `fn_d [7, 2048]`；LM Head 共享主模型 `output.weight`（`vocab_ = 248320`）流式分块扫 Hot-32K + 特殊 token `[248040..248076)` 得 Top-16；`hidden_projection [256, 2048]` 产 `hsel [7, 256]`，CPU 查 mmap 码本（约 2.3 KB）做顺序游走重打分与早停 | 拆分两种边界：`core_only`（回传 `fn_draft [1, 7, 2048]`）与 `core_plus_selector`（在 HTP 内完成 `hidden_projection`，回传 `fn_draft` + `hsel [1, 7, 256]`） |
 
 ---
@@ -68,11 +68,11 @@ FP8_OVERRIDES_JSON=/path/to/dflash2_fp8.encodings \
 ## 3. DMA-BUF / `AHardwareBuffer` / Hexagon RPCMEM 零拷贝设计
 
 `qairt_npu/include/dflash2_qnn_backend.hpp` 定义了 `Dflash2ZeroCopyBindings` 与 `IDflash2QnnBackend`：
-- **一次注册、常驻共享**：在 `init()` 时将 10.6 MiB 持久共享区（含 `k_ring`/`v_ring` 共 10.56 MiB 与全部静态 I/O 张量）通过 `rpcmem_alloc` 或 `/dev/dma_heap/system` / `AHardwareBuffer` 分配，并一次性调用 `QnnMem_register()` 绑定为 `Qnn_MemHandle_t`，映射到 DSP SMMU。
+- 以导出图的 FP32 I/O 为准，`core_plus_selector` 的静态张量合计约 20.35 MiB，其中 `k_ring` 和 `v_ring` 共约 20.16 MiB。设计在 `init()` 时通过 `rpcmem_alloc`、`/dev/dma_heap/system` 或 `AHardwareBuffer` 分配共享区，并一次性调用 `QnnMem_register()` 将其映射到 DSP SMMU。
 - **每轮零 `memcpy`**：
   - `update_context()` 直接将新算出的 5 层 K/V 覆写进 `k_ring`/`v_ring` 的 `slot = pos % 2064`；
-  - `draft_forward()` 仅在 CPU 侧原地更新 `block_embeds`（32 KB）、`rope_cos/sin`（2 KB）与 `attn_mask`（33 KB），共约 **67 KB 脏缓存行**，配合 `rpc_polling_time = 9999 us` 避免 DSP 睡眠唤醒抖动，直接触发 HTP 执行；
-  - HTP 输出写回 `fn_draft`（28 KB）与 `hsel`（3.5 KB），CPU 直接原地读取进入共享 Hot-32K LM Head 与 2.3 KB 码本顺序游走。
+  - `draft_forward()` 在 CPU 侧原地更新 `block_embeds`（64 KiB）、`rope_cos/sin`（合计 4 KiB）与 `attn_mask`（64.75 KiB），合计约 **133 KiB**，配合 `rpc_polling_time = 9999 us` 触发 HTP 执行。
+  - HTP 输出写回 `fn_draft`（56 KiB）与 `hsel`（7 KiB），CPU 直接原地读取进入共享 Hot-32K LM Head 与 2.3 KB 码本顺序游走。
 - **三端零拷贝扩展性**：当主模型部分算子运行在 Adreno GPU（OpenCL/Vulkan）时，采用 `AHardwareBuffer` 作为统一底层句柄，可同时导入 Vulkan `VK_ANDROID_external_memory_android_hardware_buffer` 与 QNN `QnnMem_register`，消除 CPU 中转。
 
 ---
@@ -89,7 +89,7 @@ FP8_OVERRIDES_JSON=/path/to/dflash2_fp8.encodings \
 
 | 阶段 | CPU 现有基线（Oryon i8mm Q4_0） | HTP v79 `W4A8`（`core_plus_selector`） | HTP v79 `W4A16`（`core_plus_selector`） | HTP v79 `FP8 / W8A16`（`core_plus_selector`） | 说明 |
 |---|---:|---:|---:|---:|---|
-| 1. 隐态/嵌入/RoPE/掩码打包 | `0.25 ms` | `0.15 ms` | `0.15 ms` | `0.15 ms` | 零拷贝原地写入 67 KB（含 `anchor + 7×MASK` 与静态 `attn_mask`） |
+| 1. 隐态/嵌入/RoPE/掩码打包 | `0.25 ms` | `0.15 ms` | `0.15 ms` | `0.15 ms` | FP32 零拷贝原地写入约 133 KiB（含 `anchor + 7×MASK` 与静态 `attn_mask`） |
 | 2. FastRPC + DMA-BUF 往返同步 | `0.00 ms` | `0.45 ms` | `0.45 ms` | `0.45 ms` | 持久 `QnnMem_register` + `rpc_polling_time=9999us`；若无零拷贝会飙升至 `1.8–2.5 ms` |
 | 3. 5 层稠密主体 + Selector 投影 | `8.95 ms` | **`2.70 ms`** | **`3.20 ms`** | **`4.70 ms`** | `W4` ~139 MB @ ~50 GB/s ≈ `2.7 ms`；`FP8/W8` ~247 MB @ ~52 GB/s ≈ `4.7 ms`（v79 HMX 原生 FP8 无反量化额外开销） |
 | 4. CPU 共享 Hot-32K LM Head + 码本游走 | `1.60 ms` | `1.50 ms` | `1.50 ms` | `1.50 ms` | `core_plus_selector` 省去 CPU 侧 `p_sel_proj_`；`core_only` 约增加 `0.12 ms` |
@@ -97,14 +97,14 @@ FP8_OVERRIDES_JSON=/path/to/dflash2_fp8.encodings \
 | **相对 CPU 基线净加速** | `1.00×` | **`2.25×`（省 6.0 ms）** | **`2.04×`（省 5.5 ms）** | **`1.59×`（省 4.0 ms）** | — |
 
 ### 4.3 盈亏平衡点分析
-1. **零拷贝是生死线**：若不做 `QnnMem_register` 持久共享环缓存，仅每轮拷贝 `10.56 MiB` KV Ring + 常规 FastRPC 唤醒（`~2.2 ms`）就会让 `FP8/W8A16` 总耗时突破 `8.5 ms`（**跌破 7.0 ms 验收线**），且 `W4A16` 净收益收缩近半。
+1. 通过 `QnnMem_register` 持久共享环缓存可省掉每轮约 `20.16 MiB` 的 FP32 KV 拷贝。常规 FastRPC 唤醒的预算约为 `2.2 ms`。
 2. **精度的真正成本是“期望接受长度（Expected AL）”**：
    - 假设主模型单次 `B=8` 验证耗时 `T_verify = 28 ms`，基线 `AL = 4.2` tokens/step：
      - CPU 基线有效吞吐：`(4.2 + 1) / (28 + 10.8) = 134.0 tok/s`；
      - 若 `W4A8` 虽快到 `4.8 ms`，但导致 `AL` 暴跌 15%（降至 `3.57`），则有效吞吐仅 `(3.57 + 1) / (28 + 4.8) = 139.3 tok/s`（仅 +4%，几乎白忙）；
      - 若 `W4A16` 或 v79 原生 `FP8` 将 `AL` 下降控制在 `< 3%`（`AL >= 4.08`）且耗时 `5.3–6.8 ms`，则有效吞吐跃升至 **`146–153 tok/s`（净提速 +9% ~ +14%）**，且大幅释放 Oryon 大核热功耗预算，降低长对话降频。
 3. **`core_only` vs `core_plus_selector` 取舍**：
-   - 二者回传带宽差距仅 `3.5 KB`（因 `fn_draft [7, 2048]` 仍需回 CPU 算共享 Hot-32K LM Head），但 `core_plus_selector` 能将 `selector.hidden_projection` 与 Layer 4 `final_norm` 融合在 HTP 8 MB VTCM 内一次完成，减少 CPU 一次激活量化与线程栅栏，**推荐默认采用 `core_plus_selector`**。
+   - 二者回传数据量相差 `7 KiB`（`fn_draft [7, 2048]` 仍需回 CPU 算共享 Hot-32K LM Head），`core_plus_selector` 能将 `selector.hidden_projection` 与 Layer 4 `final_norm` 融合在 HTP 8 MB VTCM 内一次完成，减少 CPU 一次激活量化与线程栅栏，**推荐默认采用 `core_plus_selector`**。
 
 ---
 
