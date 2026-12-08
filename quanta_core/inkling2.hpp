@@ -166,6 +166,8 @@ struct EngineOptions {
     float proactive_moe_skip_thresh = -1.0f; // -1 keeps the ProactiveExpertEngine default.
     bool vk_stream_prefill = false; // Qwen4Exp only
     int vk_pool_mb = 256;           // Vulkan streaming pool capacity in MiB
+    bool kv_nvfp4 = false;          // Opt-in Qwen4 KV cache format, takes precedence over kv_k8v4
+    bool deltanet_fused_l2 = false; // Opt-in Qwen4 head-tiled recurrence on ARM64 FP16 for dk <= 128
 };
 
 struct ShortConvSnapshot {

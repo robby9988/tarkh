@@ -3,9 +3,11 @@
 #include "../tools/expert_repack/proactive_expert_engine.hpp"
 #include "batch_kernels.hpp"
 #include "bpe.hpp"
+#include "deltanet_fused_l2.hpp"
 #include "gguf.hpp"
 #include "inkling2.hpp"
 #include "kernels.hpp"
+#include "nvfp4_kv.hpp"
 #include "pool.hpp"
 #include "qwen4_dflash2.hpp"
 #include "qwen4_eagle3.hpp"
@@ -31,6 +33,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -538,6 +541,13 @@ public:
     }
 
     bool adreno_active() const { return adreno_uma_count_ > 0 || (opts_.vk_stream_prefill && vk_.stream_ready()); }
+    bool deltanet_fused_l2_enabled() const {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        return opts_.deltanet_fused_l2 && cfg_.ssm_d_state <= 128;
+#else
+        return false;
+#endif
+    }
     bool prepacked_q4() const { return prepacked_q4_active_; }
     int packed_q4_count() const { return static_cast<int>(packed_q4_.size()); }
     bool embd_cache_enabled() const { return embd_cache_.enabled(); }
@@ -776,6 +786,10 @@ public:
             if (!kv.v.empty())  advise_range(kv.v.data(),  kv.v.size()  * sizeof(BlockQ8_0));
             if (!kv.v4.empty()) advise_range(kv.v4.data(), kv.v4.size() * sizeof(BlockQ4_0));
         }
+        for (const auto & kv : kv_caches_nvfp4_) {
+            advise_range(kv.k.data(), kv.k.size() * sizeof(onchip::NvFp4Block16));
+            advise_range(kv.v.data(), kv.v.size() * sizeof(onchip::NvFp4Block16));
+        }
         if (!ple_cache_.sets.empty()) {
             advise_range(ple_cache_.sets.data(), ple_cache_.sets.size() * sizeof(PleRowCache::Set));
         }
@@ -821,7 +835,7 @@ public:
     const std::vector<float> & batch_taps() const { return batch_taps_; } // flat [n_tokens][df2_n_taps * n_embd]
 
     // Wave 8: Zero-60MB-Copy Speculative Verification (0 MB snapshot memcpy + -63 MiB RAM saved!)
-    // During spec_recording_, run_deltanet_batch evaluates all B tokens against thread-local 64 KB S_tmp
+    // During spec_recording_, run_deltanet_batch evaluates all B tokens against scratch state
     // without mutating ssm_state_ or ssm_conv_state_. commit_spec_verify(n_acc) then advances both states
     // in-place ONCE for only the n_acc accepted tokens in a single parallel barrier.
     void begin_spec_verify(int B) {
@@ -924,6 +938,17 @@ public:
                     }
                 }
             }
+            for (auto & kv : kv_caches_nvfp4_) {
+                const size_t row_bytes = static_cast<size_t>(kv.n_kv) * kv.n_blk * sizeof(onchip::NvFp4Block16);
+                for (int k = 0; k < n_acc; ++k) {
+                    const int src_slot = spec_pos_ + acc_nodes[k];
+                    const int dst_slot = spec_pos_ + k;
+                    if (src_slot != dst_slot) {
+                        std::memcpy(kv.k_ptr(dst_slot, 0), kv.k_ptr(src_slot, 0), row_bytes);
+                        std::memcpy(kv.v_ptr(dst_slot, 0), kv.v_ptr(src_slot, 0), row_bytes);
+                    }
+                }
+            }
         } else {
             tok_history_.resize(spec_tok_len_ + static_cast<size_t>(n_acc));
         }
@@ -1007,6 +1032,12 @@ public:
     }
 
     void reset_state() {
+        for (auto & kv : kv_caches_nvfp4_) {
+            // Future rows are overwritten before the causal scan reaches them.
+            const size_t count = static_cast<size_t>(pos_) * kv.n_kv * kv.n_blk;
+            std::fill_n(kv.k.begin(), count, onchip::NvFp4Block16{});
+            std::fill_n(kv.v.begin(), count, onchip::NvFp4Block16{});
+        }
         pos_ = 0;
         spec_recording_ = false;
         spec_tree_mode_ = false;
@@ -1078,6 +1109,7 @@ public:
         std::vector<std::vector<BlockQ8_0>> kv_k;
         std::vector<std::vector<BlockQ8_0>> kv_v;
         std::vector<std::vector<BlockQ4_0>> kv_v4;
+        std::vector<std::vector<onchip::NvFp4Block16>> kv_nvfp4_k, kv_nvfp4_v;
         bool has_df2 = false;
         Qwen4Dflash2Drafter::StateSnapshot df2_state;
     };
@@ -1136,6 +1168,14 @@ public:
                 snap.kv_v[i].assign(kv.v.begin(), kv.v.begin() + count);
             }
         }
+        snap.kv_nvfp4_k.resize(kv_caches_nvfp4_.size());
+        snap.kv_nvfp4_v.resize(kv_caches_nvfp4_.size());
+        for (size_t i = 0; i < kv_caches_nvfp4_.size(); ++i) {
+            const auto & kv = kv_caches_nvfp4_[i];
+            const size_t count = static_cast<size_t>(pos_) * kv.n_kv * kv.n_blk;
+            snap.kv_nvfp4_k[i].assign(kv.k.begin(), kv.k.begin() + count);
+            snap.kv_nvfp4_v[i].assign(kv.v.begin(), kv.v.begin() + count);
+        }
         snap.has_df2 = (snap.hdr.flags & kSlotDf2) != 0;
         if (snap.has_df2) return attached_df2_->save_state_mem(snap.df2_state);
         snap.df2_state = {};
@@ -1150,7 +1190,8 @@ public:
             snap.ple_conv_hist.size() != ple_conv_hist_.size() ||
             snap.ssm_conv_state.size() != ssm_conv_state_.size() || snap.ssm_state.size() != ssm_state_.size() ||
             snap.kv_k.size() != kv_caches_.size() || snap.kv_v.size() != kv_caches_.size() ||
-            snap.kv_v4.size() != kv_caches_.size() || snap.has_df2 != ((h.flags & kSlotDf2) != 0)) return false;
+            snap.kv_v4.size() != kv_caches_.size() || snap.kv_nvfp4_k.size() != kv_caches_nvfp4_.size() ||
+            snap.kv_nvfp4_v.size() != kv_caches_nvfp4_.size() || snap.has_df2 != ((h.flags & kSlotDf2) != 0)) return false;
         for (int l = 0; l < cfg_.n_layer; ++l) {
             if (snap.ssm_conv_state[l].size() != ssm_conv_state_[l].size() ||
                 snap.ssm_state[l].size() != ssm_state_[l].size()) return false;
@@ -1160,6 +1201,11 @@ public:
             const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
             if (snap.kv_k[i].size() != count || snap.kv_v4[i].size() != (kv.v_q4 ? count : 0) ||
                 snap.kv_v[i].size() != (kv.v_q4 ? 0 : count)) return false;
+        }
+        for (size_t i = 0; i < kv_caches_nvfp4_.size(); ++i) {
+            const auto & kv = kv_caches_nvfp4_[i];
+            const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
+            if (snap.kv_nvfp4_k[i].size() != count || snap.kv_nvfp4_v[i].size() != count) return false;
         }
         if (snap.has_df2 && !valid_slot_df2(snap)) return false;
         install_slot(snap, tokens);
@@ -1505,11 +1551,14 @@ private:
     static constexpr uint32_t kSlotSuffix = 1u << 4;
     static constexpr uint32_t kSlotTap = 1u << 5;
     static constexpr uint32_t kSlotLogits = 1u << 6;
-    static constexpr uint32_t kSlotTrunkFlags = kSlotK8V4 | kSlotPle | kSlotFp16State;
-    static constexpr uint32_t kSlotV1Flags = kSlotTrunkFlags | kSlotDf2 | kSlotSuffix | kSlotTap;
+    static constexpr uint32_t kSlotNvFp4 = 1u << 7;
+    static constexpr uint32_t kSlotV1TrunkFlags = kSlotK8V4 | kSlotPle | kSlotFp16State;
+    static constexpr uint32_t kSlotV1Flags = kSlotV1TrunkFlags | kSlotDf2 | kSlotSuffix | kSlotTap;
+    static constexpr uint32_t kSlotTrunkFlags = kSlotV1TrunkFlags | kSlotNvFp4;
 
     uint32_t slot_trunk_flags() const {
-        return (opts_.kv_k8v4 ? kSlotK8V4 : 0) | (cfg_.has_ple ? kSlotPle : 0) |
+        const uint32_t kv_flag = opts_.kv_nvfp4 ? kSlotNvFp4 : (opts_.kv_k8v4 ? kSlotK8V4 : 0);
+        return kv_flag | (cfg_.has_ple ? kSlotPle : 0) |
                (sizeof(SsmElem) == 2 ? kSlotFp16State : 0);
     }
 
@@ -1562,7 +1611,7 @@ private:
         h.n_embd = cfg_.n_embd;
         h.n_head_kv = cfg_.n_head_kv;
         h.n_head_dim = cfg_.n_head_dim;
-        h.n_full_attn = static_cast<uint32_t>(kv_caches_.size());
+        h.n_full_attn = static_cast<uint32_t>(kv_caches_.size() + kv_caches_nvfp4_.size());
         h.n_recr = h.n_layer - h.n_full_attn;
         h.ssm_conv_k = cfg_.ssm_conv_k;
         h.ssm_d_state = cfg_.ssm_d_state;
@@ -1583,15 +1632,16 @@ private:
     bool valid_slot_header(const Qwen4SlotHeader & h) const {
         if (!slot_version_valid(h)) return false;
         const bool legacy = h.version == 1;
+        const uint32_t allowed_flags = legacy ? kSlotV1Flags : (kSlotV1Flags | kSlotLogits | kSlotNvFp4);
         const uint32_t max_tap_len = static_cast<uint32_t>(cfg_.n_layer) * static_cast<uint32_t>(cfg_.n_embd);
         return h.model_sig == (legacy ? model_signature() : slot_signature()) &&
-               (h.flags & ~(legacy ? kSlotV1Flags : (kSlotV1Flags | kSlotLogits))) == 0 &&
+               (h.flags & ~allowed_flags) == 0 &&
                (h.flags & kSlotTrunkFlags) == slot_trunk_flags() &&
                (legacy || ((h.df2_sig != 0) == ((h.flags & kSlotDf2) != 0))) &&
                h.pos <= static_cast<uint32_t>(opts_.max_ctx) && h.n_tokens == h.pos && h.tok_hist_len == h.pos &&
                h.n_layer == static_cast<uint32_t>(cfg_.n_layer) && h.n_embd == static_cast<uint32_t>(cfg_.n_embd) &&
                h.n_head_kv == static_cast<uint32_t>(cfg_.n_head_kv) && h.n_head_dim == static_cast<uint32_t>(cfg_.n_head_dim) &&
-               h.n_full_attn == kv_caches_.size() && h.n_recr == h.n_layer - h.n_full_attn &&
+               h.n_full_attn == kv_caches_.size() + kv_caches_nvfp4_.size() && h.n_recr == h.n_layer - h.n_full_attn &&
                h.ssm_conv_k == static_cast<uint32_t>(cfg_.ssm_conv_k) && h.ssm_d_state == static_cast<uint32_t>(cfg_.ssm_d_state) &&
                h.ssm_n_group == static_cast<uint32_t>(cfg_.ssm_n_group) && h.ssm_dt_rank == static_cast<uint32_t>(cfg_.ssm_dt_rank) &&
                h.ple_hist_pos == (cfg_.has_ple ? h.pos : 0) && h.ple_conv_len == ple_conv_hist_.size() &&
@@ -1633,6 +1683,10 @@ private:
             const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
             if (!fn(kv.k, count) || !(kv.v_q4 ? fn(kv.v4, count) : fn(kv.v, count))) return false;
         }
+        for (const auto & kv : engine.kv_caches_nvfp4_) {
+            const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
+            if (!fn(kv.k, count) || !fn(kv.v, count)) return false;
+        }
         return true;
     }
 
@@ -1665,6 +1719,13 @@ private:
             const auto & kv = kv_caches_[i];
             const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
             if (!read(snap.kv_k[i], count) || !(kv.v_q4 ? read(snap.kv_v4[i], count) : read(snap.kv_v[i], count))) return false;
+        }
+        snap.kv_nvfp4_k.resize(kv_caches_nvfp4_.size());
+        snap.kv_nvfp4_v.resize(kv_caches_nvfp4_.size());
+        for (size_t i = 0; i < kv_caches_nvfp4_.size(); ++i) {
+            const auto & kv = kv_caches_nvfp4_[i];
+            const size_t count = static_cast<size_t>(h.pos) * kv.n_kv * kv.n_blk;
+            if (!read(snap.kv_nvfp4_k[i], count) || !read(snap.kv_nvfp4_v[i], count)) return false;
         }
         return true;
     }
@@ -1719,6 +1780,11 @@ private:
             std::copy(snap.kv_k[i].begin(), snap.kv_k[i].end(), kv.k.begin());
             if (kv.v_q4) std::copy(snap.kv_v4[i].begin(), snap.kv_v4[i].end(), kv.v4.begin());
             else std::copy(snap.kv_v[i].begin(), snap.kv_v[i].end(), kv.v.begin());
+        }
+        for (size_t i = 0; i < kv_caches_nvfp4_.size(); ++i) {
+            auto & kv = kv_caches_nvfp4_[i];
+            std::copy(snap.kv_nvfp4_k[i].begin(), snap.kv_nvfp4_k[i].end(), kv.k.begin());
+            std::copy(snap.kv_nvfp4_v[i].begin(), snap.kv_nvfp4_v[i].end(), kv.v.begin());
         }
         if (!logits_current_ && h.pos != 0) {
             begin_cpu_inference(pool_);
@@ -1847,8 +1913,14 @@ private:
         BlockQ8_0 * k_ptr(int pos, int h) { return k.data() + (static_cast<size_t>(pos) * n_kv + h) * n_blk; }
         BlockQ8_0 * v_ptr(int pos, int h) { return v.data() + (static_cast<size_t>(pos) * n_kv + h) * n_blk; }
         BlockQ4_0 * v4_ptr(int pos, int h) { return v4.data() + (static_cast<size_t>(pos) * n_kv + h) * n_blk; }
+        void write_kv(int pos, int h, const float * kh, const float * vh) {
+            quantize_q8_0(kh, k_ptr(pos, h), d_head);
+            if (v_q4) quantize_q4_0(vh, v4_ptr(pos, h), d_head);
+            else      quantize_q8_0(vh, v_ptr(pos, h), d_head);
+        }
     };
     std::vector<KvCacheQ8> kv_caches_;
+    std::vector<onchip::NvFp4KvCache> kv_caches_nvfp4_;
 
     // 4-Way Set-Associative LFU/Aging RAM Row Cache for Lazy Flash PLE Table
     // Supports lightweight 16 MiB default (12 GB) up to 256/512 MiB hot resident table (16 GB)!
@@ -1977,7 +2049,7 @@ private:
         std::vector<const BlockQ8_0 *> moe_in_q8_ptrs, moe_mid_q8_ptrs;
         std::vector<float *> moe_g_dsts, moe_u_dsts, moe_y_dsts;
         std::vector<BlockQ8_0> moe_mq8;
-        // Thread-local 32KB (FP16) / 64KB (FP32) S_tmp scratch for Zero-60MB-Copy speculative DeltaNet
+        // Per-head scratch for linear speculative verification on the reference path.
         std::vector<SsmElem> spec_s_tmp;
         std::vector<SsmElem> spec_s_tree_pool; // Wave 10: ref-counted per-head tree S-state pool (nv * peak_slots * dk*dk)
         // PLE batch miss scratch
@@ -2073,7 +2145,6 @@ private:
             moe_u_dsts.resize(BK);
             moe_y_dsts.resize(BK);
             moe_mq8.resize(static_cast<size_t>(BK) * (MI / 32 + 2));
-            spec_s_tmp.resize(static_cast<size_t>(nv) * dk * dk); // 2 MiB total vs 60 MiB old snapshot!
         }
     };
     BatchArena ba_;
@@ -2086,6 +2157,9 @@ private:
     std::vector<float> ple_key_buf_, ple_val_buf_, ple_qry_buf_, ple_gated_buf_, ple_normed_buf_;
     std::vector<float> hc_xn_, hc_lo_inj_, hc_gate_;
     std::vector<float> qkvz_buf_, ba_buf_, ssm_y_all_, attn_q_full_, attn_k_, attn_v_, attn_out_;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    std::vector<float> deltanet_gates_;
+#endif
     std::vector<float> router_logits_, pf_logits_, exp_outs_, moe_had_x_;
     RssAnonPinArena dense_pin_arena_;
     Qwen4ExpertSlabCache exp_cache_;
@@ -2617,8 +2691,16 @@ private:
         }
         // Sync actual expert count from tensor dims
         cfg_.n_expert = static_cast<int>(layers_[0].ffn_gate_inp->ne[1]);
-        kv_caches_.resize(n_full);
-        for (int i = 0; i < n_full; ++i) kv_caches_[i].init(opts_.max_ctx, cfg_.n_head_kv, cfg_.n_head_dim, opts_.kv_k8v4);
+        if (opts_.kv_nvfp4) {
+            if (n_full > 0 && (cfg_.n_head_dim <= 0 || cfg_.n_head_dim % 16 != 0)) {
+                throw std::runtime_error("Qwen4 NVFP4 KV requires a head dimension divisible by 16");
+            }
+            kv_caches_nvfp4_.resize(n_full);
+            for (auto & kv : kv_caches_nvfp4_) kv.init(opts_.max_ctx, cfg_.n_head_kv, cfg_.n_head_dim);
+        } else {
+            kv_caches_.resize(n_full);
+            for (auto & kv : kv_caches_) kv.init(opts_.max_ctx, cfg_.n_head_kv, cfg_.n_head_dim, opts_.kv_k8v4);
+        }
     }
 
     void init_buffers() {
@@ -3951,6 +4033,34 @@ private:
 #endif
     }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    void run_deltanet_l2(int l, int B, const float * qkvz, const float * ba,
+                         const float * ssm_a, const float * ssm_dt, const float * ssm_nw, float * y) {
+        const onchip::DeltaNetConfig cfg{cfg_.ssm_d_state, cfg_.ssm_n_group, cfg_.ssm_dt_rank, cfg_.rms_eps};
+        const int k_dim = cfg.nk * cfg.dk;
+        const int c_dim = 2 * k_dim + cfg.nv * cfg.dk;
+        const size_t stride = B > 1 ? static_cast<size_t>(c_dim + cfg.nv * cfg.dk) : 0;
+        const size_t gate_count = static_cast<size_t>(B) * cfg.nv;
+        deltanet_gates_.resize(2 * gate_count);
+        float * beta = deltanet_gates_.data();
+        float * decay = beta + gate_count;
+        for (int t = 0; t < B; ++t) {
+            const size_t offset = static_cast<size_t>(t) * cfg.nv;
+            const float * ba_t = ba + 2 * offset;
+            for (int hv = 0; hv < cfg.nv; ++hv) {
+                beta[offset + hv] = sigmoid_f(ba_t[hv]);
+                decay[offset + hv] = std::exp(ssm_a[hv] * softplus_f(ba_t[cfg.nv + hv] + ssm_dt[hv]));
+            }
+        }
+        auto * state = reinterpret_cast<uint16_t *>(ssm_state_[l].data());
+        pool_.parallel_steal(cfg.nv, 2, [&](int h0, int h1) {
+            onchip::deltanet_head_range_fused_fp16(
+                cfg, h0, h1, B, state, qkvz, qkvz + k_dim, qkvz + 2 * k_dim, qkvz + c_dim,
+                beta, decay, ssm_nw, y, !spec_recording_, nullptr, stride, stride, stride, stride);
+        });
+    }
+#endif
+
     // Fused Single-Pass Gated DeltaNet (Single-barrier wqkv_z+beta_alpha + NEON conv1d+silu + 1-store DeltaNet!)
     void run_deltanet_step(int l, const Qwen4Layer & ly, const float * x, float * out) {
         const int dk = cfg_.ssm_d_state;
@@ -4038,6 +4148,13 @@ private:
         const float * ssm_a = reinterpret_cast<const float *>(ly.ssm_a->data);
         const float * ssm_dt = reinterpret_cast<const float *>(ly.ssm_dt->data);
         const float * ssm_nw = reinterpret_cast<const float *>(ly.ssm_norm->data);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        if (deltanet_fused_l2_enabled()) {
+            run_deltanet_l2(l, 1, qkvz_buf_.data(), ba_buf_.data(), ssm_a, ssm_dt, ssm_nw, ssm_y_all_.data());
+            matvec_parallel(*ly.ssm_out, ssm_y_all_.data(), out);
+            return;
+        }
+#endif
         const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
 
         pool_.parallel_steal(nv, 2, [&](int h0, int h1) {
@@ -4204,11 +4321,19 @@ private:
         const float * ssm_a = reinterpret_cast<const float *>(ly.ssm_a->data);
         const float * ssm_dt = reinterpret_cast<const float *>(ly.ssm_dt->data);
         const float * ssm_nw = reinterpret_cast<const float *>(ly.ssm_norm->data);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        if (!ro_tree && deltanet_fused_l2_enabled()) {
+            run_deltanet_l2(l, B, qkvz_b, ba_b, ssm_a, ssm_dt, ssm_nw, y_b);
+            matvec_batch_parallel(*ly.ssm_out, B, y_b, v_dim, out_b, H);
+            return;
+        }
+#endif
         const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
 
         // Parallelize across the 32 independent V-heads: each thread runs all B tokens while S stays HOT in L1D!
         // Wave 10: In spec_tree_mode_, use ref-counted per-head S-pool (reuses parent slot in-place on last child!).
         const int peak_slots = ro_tree ? tree_peak_slots_ : 1;
+        if (ro_spec && !ro_tree) ba_.spec_s_tmp.resize(static_cast<size_t>(nv) * dk * dk);
         pool_.parallel_steal(nv, 2, [&](int h0, int h1) {
             for (int hv = h0; hv < h1; ++hv) {
                 const int hk = hv % nk;
@@ -4279,15 +4404,64 @@ private:
         matvec_batch_parallel(*ly.ssm_out, B, y_b, v_dim, out_b, H);
     }
 
-    // Full GQA Attention (16Q / 2KV, Q8_0 KV Cache, NeoX Partial RoPE 64/256, Sigmoid Output Gate!)
+    template <typename Kv>
+    static void attn_dot_4q(Kv & kv, int slot, int hk, int dh, float scale, const float * q,
+                            const BlockQ8_0 (&qq)[4][8], const float (&dq)[4][8], float (&sc)[4]) {
+        if constexpr (std::is_same_v<Kv, onchip::NvFp4KvCache>) {
+            onchip::dot_q_k_nvfp4_4q(q, q + 2 * dh, q + 4 * dh, q + 6 * dh,
+                                     kv.k_ptr(slot, hk), dh, scale * kv.k_tensor_scale, sc);
+        } else {
+            dot_q8_0_q8_0_nb_4q(dh / 32, kv.k_ptr(slot, hk), qq[0], qq[1], qq[2], qq[3],
+                                dq[0], dq[1], dq[2], dq[3], sc[0], sc[1], sc[2], sc[3]);
+        }
+    }
+
+    template <typename Kv>
+    static void attn_accum_4q(Kv & kv, int slot, int hk, int dh, float (&acc)[4][256], const float (&w)[4]) {
+        if constexpr (std::is_same_v<Kv, onchip::NvFp4KvCache>) {
+            onchip::axpy_v_nvfp4_4q(acc[0], acc[1], acc[2], acc[3], kv.v_ptr(slot, hk), dh, w, kv.v_tensor_scale);
+        } else if (kv.v_q4) {
+            accum_q4_0_v_4q(dh / 32, acc[0], acc[1], acc[2], acc[3], kv.v4_ptr(slot, hk), w[0], w[1], w[2], w[3]);
+        } else {
+            accum_q8_0_v_4q(dh / 32, acc[0], acc[1], acc[2], acc[3], kv.v_ptr(slot, hk), w[0], w[1], w[2], w[3]);
+        }
+    }
+
+    template <typename Kv>
+    static float attn_dot_1q(Kv & kv, int slot, int hk, int dh, float scale, const float * q) {
+        if constexpr (std::is_same_v<Kv, onchip::NvFp4KvCache>) {
+            return onchip::dot_q_k_nvfp4(q, kv.k_ptr(slot, hk), dh, kv.k_tensor_scale) * scale;
+        } else {
+            return dot_q8_0_f32_1r(dh, kv.k_ptr(slot, hk), q) * scale;
+        }
+    }
+
+    template <typename Kv>
+    static void attn_accum_1q(Kv & kv, int slot, int hk, int dh, float * acc, float w) {
+        if constexpr (std::is_same_v<Kv, onchip::NvFp4KvCache>) {
+            onchip::axpy_v_nvfp4(acc, kv.v_ptr(slot, hk), dh, w, kv.v_tensor_scale);
+        } else if (kv.v_q4) {
+            accum_q4_0_v(acc, kv.v4_ptr(slot, hk), dh, w);
+        } else {
+            accum_q8_0_v(acc, kv.v_ptr(slot, hk), dh, w);
+        }
+    }
+
+    // Pick the KV format once per layer so the attention scan has no format checks per token.
     void run_full_attn_step(int l, const Qwen4Layer & ly, const float * x, float * out) {
+        const int kv_idx = full_attn_idx_[l];
+        if (opts_.kv_nvfp4) run_full_attn_step(kv_caches_nvfp4_[kv_idx], ly, x, out);
+        else                run_full_attn_step(kv_caches_[kv_idx], ly, x, out);
+    }
+
+    template <typename Kv>
+    void run_full_attn_step(Kv & kv, const Qwen4Layer & ly, const float * x, float * out) {
+        constexpr bool nvfp4 = std::is_same_v<Kv, onchip::NvFp4KvCache>;
         const int nh = cfg_.n_head;
         const int nkv = cfg_.n_head_kv;
         const int dh = cfg_.n_head_dim;
         const int nrot = cfg_.n_rot;
         const int half = nrot / 2;
-        const int kv_idx = full_attn_idx_[l];
-        auto & kv = kv_caches_[kv_idx];
 
         // Fused single-quantization + single-barrier Q+K+V dispatch (PreQ8_0_32 for Q4_0/Q8_0!)
         const int mq = static_cast<int>(ly.wq->ne[1]);
@@ -4343,7 +4517,7 @@ private:
             s_tab[i] = std::sin(ang);
         }
 
-        // Normalize & RoPE K, then store Q8_0 K & (Q8_0 or Q4_0 K8V4) V into KV cache
+        // Normalize and rotate K before writing the selected KV format.
         for (int hk = 0; hk < nkv; ++hk) {
             float * kh = attn_k_.data() + hk * dh;
             rmsnorm_1d(kh, knw, kh, dh, cfg_.rms_eps);
@@ -4352,9 +4526,7 @@ private:
                 kh[i]        = x0 * c_tab[i] - x1 * s_tab[i];
                 kh[i + half] = x0 * s_tab[i] + x1 * c_tab[i];
             }
-            quantize_q8_0(kh, kv.k_ptr(pos_, hk), dh);
-            if (kv.v_q4) quantize_q4_0(attn_v_.data() + hk * dh, kv.v4_ptr(pos_, hk), dh);
-            else         quantize_q8_0(attn_v_.data() + hk * dh, kv.v_ptr(pos_, hk),  dh);
+            kv.write_kv(pos_, hk, kh, attn_v_.data() + hk * dh);
         }
 
         const int seq_len = pos_ + 1;
@@ -4381,8 +4553,10 @@ private:
                             qh[i]        = x0 * c_tab[i] - x1 * s_tab[i];
                             qh[i + half] = x0 * s_tab[i] + x1 * c_tab[i];
                         }
-                        quantize_q8_0(qh, all_qq[gr][q], dh);
-                        for (int b = 0; b < nb_d; ++b) all_dq[gr][q][b] = fp16_to_fp32(all_qq[gr][q][b].d) * scale;
+                        if constexpr (!nvfp4) {
+                            quantize_q8_0(qh, all_qq[gr][q], dh);
+                            for (int b = 0; b < nb_d; ++b) all_dq[gr][q][b] = fp16_to_fp32(all_qq[gr][q][b].d) * scale;
+                        }
                     }
                 }
                 const int n_splits = 2;
@@ -4400,6 +4574,7 @@ private:
                         const int s_beg = (sp == 0) ? 0 : mid_t;
                         const int s_end = (sp == 0) ? mid_t : seq_len;
                         const int hk = (gr * 4) / gqa;
+                        const float * q_group = attn_q_full_.data() + (gr * 4) * (2 * dh);
                         auto & pt = parts[static_cast<size_t>(tid)];
                         for (int q = 0; q < 4; ++q) {
                             std::memset(pt.acc[q], 0, static_cast<size_t>(dh) * sizeof(float));
@@ -4408,10 +4583,7 @@ private:
                         }
                         for (int t = s_beg; t < s_end; ++t) {
                             float sc[4];
-                            dot_q8_0_q8_0_nb_4q(nb_d, kv.k_ptr(t, hk),
-                                                all_qq[gr][0], all_qq[gr][1], all_qq[gr][2], all_qq[gr][3],
-                                                all_dq[gr][0], all_dq[gr][1], all_dq[gr][2], all_dq[gr][3],
-                                                sc[0], sc[1], sc[2], sc[3]);
+                            attn_dot_4q(kv, t, hk, dh, scale, q_group, all_qq[gr], all_dq[gr], sc);
                             float w[4];
                             for (int q = 0; q < 4; ++q) {
                                 if (sc[q] > pt.m[q]) {
@@ -4427,8 +4599,7 @@ private:
                                     w[q] = 0.0f;
                                 }
                             }
-                            if (kv.v_q4) accum_q4_0_v_4q(nb_d, pt.acc[0], pt.acc[1], pt.acc[2], pt.acc[3], kv.v4_ptr(t, hk), w[0], w[1], w[2], w[3]);
-                            else         accum_q8_0_v_4q(nb_d, pt.acc[0], pt.acc[1], pt.acc[2], pt.acc[3], kv.v_ptr(t, hk),  w[0], w[1], w[2], w[3]);
+                            attn_accum_4q(kv, t, hk, dh, pt.acc, w);
                         }
                     }
                 });
@@ -4465,9 +4636,10 @@ private:
                 for (int gr = g0; gr < g1; ++gr) {
                     const int hbase = gr * 4;
                     const int hk = hbase / gqa;
+                    float * q_group = attn_q_full_.data() + hbase * (2 * dh);
                     const float * gh[4];
                     for (int q = 0; q < 4; ++q) {
-                        float * qh = attn_q_full_.data() + (hbase + q) * (2 * dh);
+                        float * qh = q_group + q * (2 * dh);
                         gh[q] = qh + dh;
                         rmsnorm_1d(qh, qnw, qh, dh, cfg_.rms_eps);
                         for (int i = 0; i < half; ++i) {
@@ -4475,16 +4647,17 @@ private:
                             qh[i]        = x0 * c_tab[i] - x1 * s_tab[i];
                             qh[i + half] = x0 * s_tab[i] + x1 * c_tab[i];
                         }
-                        quantize_q8_0(qh, qq[q], dh);
-                        for (int b = 0; b < nb_d; ++b) dq[q][b] = fp16_to_fp32(qq[q][b].d) * scale;
+                        if constexpr (!nvfp4) {
+                            quantize_q8_0(qh, qq[q], dh);
+                            for (int b = 0; b < nb_d; ++b) dq[q][b] = fp16_to_fp32(qq[q][b].d) * scale;
+                        }
                         std::memset(acc[q], 0, static_cast<size_t>(dh) * sizeof(float));
                     }
                     float m[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
                     float se[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     for (int t = 0; t < seq_len; ++t) {
                         float sc[4];
-                        dot_q8_0_q8_0_nb_4q(nb_d, kv.k_ptr(t, hk), qq[0], qq[1], qq[2], qq[3],
-                                            dq[0], dq[1], dq[2], dq[3], sc[0], sc[1], sc[2], sc[3]);
+                        attn_dot_4q(kv, t, hk, dh, scale, q_group, qq, dq, sc);
                         float w[4];
                         for (int q = 0; q < 4; ++q) {
                             if (sc[q] > m[q]) {
@@ -4500,8 +4673,7 @@ private:
                                 w[q] = 0.0f;
                             }
                         }
-                        if (kv.v_q4) accum_q4_0_v_4q(nb_d, acc[0], acc[1], acc[2], acc[3], kv.v4_ptr(t, hk), w[0], w[1], w[2], w[3]);
-                        else         accum_q8_0_v_4q(nb_d, acc[0], acc[1], acc[2], acc[3], kv.v_ptr(t, hk),  w[0], w[1], w[2], w[3]);
+                        attn_accum_4q(kv, t, hk, dh, acc, w);
                     }
                     for (int q = 0; q < 4; ++q) {
                         const float inv_e = 1.0f / std::max(se[q], 1e-12f);
@@ -4534,7 +4706,7 @@ private:
                     float m = -1e30f, se = 0.0f;
                     std::fill(acc.begin(), acc.end(), 0.0f);
                     for (int t = 0; t < seq_len; ++t) {
-                        const float sc = dot_q8_0_f32_1r(dh, kv.k_ptr(t, hk), qh) * scale;
+                        const float sc = attn_dot_1q(kv, t, hk, dh, scale, qh);
                         float w = 0.0f;
                         if (sc > m) {
                             const float rs = fast_exp_neg(m - sc);
@@ -4545,10 +4717,7 @@ private:
                             w = fast_exp_neg(sc - m);
                             se += w;
                         }
-                        if (w > 0.0f) {
-                            if (kv.v_q4) accum_q4_0_v(acc.data(), kv.v4_ptr(t, hk), dh, w);
-                            else         accum_q8_0_v(acc.data(), kv.v_ptr(t, hk),  dh, w);
-                        }
+                        if (w > 0.0f) attn_accum_1q(kv, t, hk, dh, acc.data(), w);
                     }
                     const float inv_e = 1.0f / std::max(se, 1e-12f);
                     float * oh = attn_out_.data() + h * dh;
@@ -4560,8 +4729,16 @@ private:
         matvec_parallel(*ly.wo, attn_out_.data(), out);
     }
 
-    // Wave 8 Batched Full GQA Attention: Zero-Malloc ba_ + Fused QKV + Online GQA-4x SDOT FlashAttention + K8V4!
     void run_full_attn_batch(int l, const Qwen4Layer & ly, int B, const float * cur_b, float * out_b) {
+        const int kv_idx = full_attn_idx_[l];
+        if (opts_.kv_nvfp4) run_full_attn_batch(kv_caches_nvfp4_[kv_idx], ly, B, cur_b, out_b);
+        else                run_full_attn_batch(kv_caches_[kv_idx], ly, B, cur_b, out_b);
+    }
+
+    // Batched full GQA attention, sharing the same KV kernels as single-token decode.
+    template <typename Kv>
+    void run_full_attn_batch(Kv & kv, const Qwen4Layer & ly, int B, const float * cur_b, float * out_b) {
+        constexpr bool nvfp4 = std::is_same_v<Kv, onchip::NvFp4KvCache>;
         const int H = cfg_.n_embd;
         const int nh = cfg_.n_head;
         const int nkv = cfg_.n_head_kv;
@@ -4571,8 +4748,6 @@ private:
         const int q_dim = nh * dh * 2;
         const int kv_dim = nkv * dh;
         const int o_dim = nh * dh;
-        const int kv_idx = full_attn_idx_[l];
-        auto & kv = kv_caches_[kv_idx];
 
         float * q_b    = ba_.q_b.data();
         float * k_b    = ba_.k_b.data();
@@ -4609,10 +4784,8 @@ private:
                     kh[i]        = x0 * ct[i] - x1 * st[i];
                     kh[i + half] = x0 * st[i] + x1 * ct[i];
                 }
-                quantize_q8_0(kh, kv.k_ptr(kv_slot, hk), dh);
                 const float * vh = v_b + static_cast<size_t>(t) * kv_dim + hk * dh;
-                if (kv.v_q4) quantize_q4_0(vh, kv.v4_ptr(kv_slot, hk), dh);
-                else         quantize_q8_0(vh, kv.v_ptr(kv_slot, hk),  dh);
+                kv.write_kv(kv_slot, hk, kh, vh);
             }
         }
 
@@ -4630,9 +4803,10 @@ private:
                         const int p = pos_ + t;
                         const float * ct = c_all + static_cast<size_t>(t) * half;
                         const float * st = s_all + static_cast<size_t>(t) * half;
+                        float * q_group = q_b + static_cast<size_t>(t) * q_dim + hbase * (2 * dh);
                         const float * gh[4];
                         for (int q = 0; q < 4; ++q) {
-                            float * qh = q_b + static_cast<size_t>(t) * q_dim + (hbase + q) * (2 * dh);
+                            float * qh = q_group + q * (2 * dh);
                             gh[q] = qh + dh;
                             rmsnorm_1d(qh, qnw, qh, dh, cfg_.rms_eps);
                             for (int i = 0; i < half; ++i) {
@@ -4640,16 +4814,17 @@ private:
                                 qh[i]        = x0 * ct[i] - x1 * st[i];
                                 qh[i + half] = x0 * st[i] + x1 * ct[i];
                             }
-                            quantize_q8_0(qh, qq[q], dh);
-                            for (int b = 0; b < nb_d; ++b) dq[q][b] = fp16_to_fp32(qq[q][b].d) * scale;
+                            if constexpr (!nvfp4) {
+                                quantize_q8_0(qh, qq[q], dh);
+                                for (int b = 0; b < nb_d; ++b) dq[q][b] = fp16_to_fp32(qq[q][b].d) * scale;
+                            }
                             std::memset(acc[q], 0, static_cast<size_t>(dh) * sizeof(float));
                         }
                         float m[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
                         float se[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                         auto attend_slot = [&](int s) {
                             float sc[4];
-                            dot_q8_0_q8_0_nb_4q(nb_d, kv.k_ptr(s, hk), qq[0], qq[1], qq[2], qq[3],
-                                                dq[0], dq[1], dq[2], dq[3], sc[0], sc[1], sc[2], sc[3]);
+                            attn_dot_4q(kv, s, hk, dh, scale, q_group, qq, dq, sc);
                             float w[4];
                             for (int q = 0; q < 4; ++q) {
                                 if (sc[q] > m[q]) {
@@ -4665,8 +4840,7 @@ private:
                                     w[q] = 0.0f;
                                 }
                             }
-                            if (kv.v_q4) accum_q4_0_v_4q(nb_d, acc[0], acc[1], acc[2], acc[3], kv.v4_ptr(s, hk), w[0], w[1], w[2], w[3]);
-                            else         accum_q8_0_v_4q(nb_d, acc[0], acc[1], acc[2], acc[3], kv.v_ptr(s, hk),  w[0], w[1], w[2], w[3]);
+                            attn_accum_4q(kv, s, hk, dh, acc, w);
                         };
                         if (is_tree) {
                             for (int s = 0; s < pos_; ++s) attend_slot(s);
@@ -4712,7 +4886,7 @@ private:
                         float m = -1e30f, se = 0.0f;
                         std::fill(acc.begin(), acc.end(), 0.0f);
                         auto attend_slot1 = [&](int s) {
-                            const float sc = dot_q8_0_f32_1r(dh, kv.k_ptr(s, hk), qh) * scale;
+                            const float sc = attn_dot_1q(kv, s, hk, dh, scale, qh);
                             float w = 0.0f;
                             if (sc > m) {
                                 const float rs = fast_exp_neg(m - sc);
@@ -4723,10 +4897,7 @@ private:
                                 w = fast_exp_neg(sc - m);
                                 se += w;
                             }
-                            if (w > 0.0f) {
-                                if (kv.v_q4) accum_q4_0_v(acc.data(), kv.v4_ptr(s, hk), dh, w);
-                                else         accum_q8_0_v(acc.data(), kv.v_ptr(s, hk),  dh, w);
-                            }
+                            if (w > 0.0f) attn_accum_1q(kv, s, hk, dh, acc.data(), w);
                         };
                         if (is_tree) {
                             for (int s = 0; s < pos_; ++s) attend_slot1(s);

@@ -23,12 +23,20 @@ static bool near(float a, float b, float tol = 1e-3f) {
 
 enum class FixtureQ4 { None, RowMajor, Prepacked, PoolExhausted, Oversized };
 
+struct Qwen4FixtureOptions {
+    FixtureQ4 q4 = FixtureQ4::None;
+    bool q2_moe = false;
+    bool compact = false;
+    int n_kv = 2;
+    int dk = 32;
+};
+
 // The Q2 fixture routes to experts 0..4. Some cold IDs are interleaved with hot IDs.
 static constexpr uint8_t qwen4_cold_masks[] = {0x22, 0x0c};
 
 // Minimal synthetic GGUF v3 writer for testing Qwen4ExpEngine (DeltaNet + FullAttn + PLE + MoE + Slot Cache)
-static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4 = FixtureQ4::None,
-                                         bool q2_moe = false, bool compact = false) {
+static void write_synthetic_qwen4exp_gguf(const std::string & path, Qwen4FixtureOptions options = {}) {
+    const auto [q4, q2_moe, compact, n_kv, dk] = options;
     struct KvEntry {
         std::string key;
         uint32_t vtype;
@@ -48,16 +56,16 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4
     };
 
     constexpr int L = 2; // layer 0: DeltaNet recurrent, layer 1: FullAttn + PLE
-    constexpr int H = 64, NKV = 2, HD = 32, NROT = 16;
+    constexpr int H = 64, HD = 32, NROT = 16;
     const int NH = q4 == FixtureQ4::Oversized ? 512 : (q4 == FixtureQ4::PoolExhausted ? 256 : 4);
     constexpr int MI = 64, SI = 64, HC = 2, LR = 32;
     const int E = q2_moe ? 6 : 4, K = q2_moe ? 5 : 2;
-    constexpr int DK = 32, NG = 2, NV = 4, CK = 4, V = 64;
+    constexpr int NG = 2, NV = 4, CK = 4, V = 64;
     constexpr int HC_DIM = HC * H;
-    constexpr int K_DIM = NG * DK;
-    constexpr int V_DIM = NV * DK;
-    constexpr int C_DIM = 2 * K_DIM + V_DIM;
-    constexpr int QKVZ_DIM = C_DIM + V_DIM;
+    const int K_DIM = NG * dk;
+    const int V_DIM = NV * dk;
+    const int C_DIM = 2 * K_DIM + V_DIM;
+    const int QKVZ_DIM = C_DIM + V_DIM;
 
     std::vector<KvEntry> kvs;
     auto add_str = [&](const std::string & k, const std::string & v) {
@@ -96,7 +104,7 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4
     add_u32("qwen4exp.block_count", L);
     add_u32("qwen4exp.embedding_length", H);
     add_u32("qwen4exp.attention.head_count", NH);
-    add_u32("qwen4exp.attention.head_count_kv", NKV);
+    add_u32("qwen4exp.attention.head_count_kv", n_kv);
     add_u32("qwen4exp.attention.key_length", HD);
     add_u32("qwen4exp.rope.dimension_count", NROT);
     add_u32("qwen4exp.expert_feed_forward_length", MI);
@@ -105,7 +113,7 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4
     add_u32("qwen4exp.expert_used_count", K);
     add_u32("qwen4exp.hyper_connection.count", HC);
     add_u32("qwen4exp.hyper_connection.low_rank", LR);
-    add_u32("qwen4exp.ssm.state_size", DK);
+    add_u32("qwen4exp.ssm.state_size", dk);
     add_u32("qwen4exp.ssm.group_count", NG);
     add_u32("qwen4exp.ssm.time_step_rank", NV);
     add_u32("qwen4exp.ssm.conv_kernel", CK);
@@ -177,7 +185,7 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4
     }
     add_f32_t("output_hc_norm.weight", {HC_DIM}, 0.1f, 1.0f);
     add_f32_t("output_hc_down.weight", {HC_DIM, LR}, 0.5f);
-    add_f32_t("output_hc_up.weight", {LR, HC}, 0.5f);
+    add_f32_t("output_hc_up.weight", {LR, HC_DIM}, 0.5f);
 
     // PLE table: 128 rows x 32 elems in Q4_0 (18 bytes per row).
     {
@@ -205,18 +213,18 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4
         add_f32_t(p + "hc_ffn_down_inject.weight", {HC_DIM, LR + HC}, 0.5f);
 
         if (l == 0) {
-            add_f32_t(p + "attn_qkv_gate.weight", {H, QKVZ_DIM}, 0.5f);
-            add_f32_t(p + "ssm_conv1d.weight", {CK, C_DIM}, 0.5f);
+            add_f32_t(p + "attn_qkv_gate.weight", {H, static_cast<uint64_t>(QKVZ_DIM)}, 0.5f);
+            add_f32_t(p + "ssm_conv1d.weight", {CK, static_cast<uint64_t>(C_DIM)}, 0.5f);
             add_f32_t(p + "ssm_dt.bias", {NV}, 0.2f);
             add_f32_t(p + "ssm_a", {NV}, 0.2f, -1.0f);
             add_f32_t(p + "ssm_beta_alpha.weight", {H, 2 * NV}, 0.5f);
-            add_f32_t(p + "ssm_norm.weight", {DK}, 0.1f, 1.0f);
-            add_f32_t(p + "ssm_out.weight", {V_DIM, H}, 0.5f);
+            add_f32_t(p + "ssm_norm.weight", {static_cast<uint64_t>(dk)}, 0.1f, 1.0f);
+            add_f32_t(p + "ssm_out.weight", {static_cast<uint64_t>(V_DIM), H}, 0.5f);
         } else {
             if (q4 == FixtureQ4::None) add_f32_t(p + "attn_q.weight", {H, static_cast<uint64_t>(NH * HD * 2)}, 0.5f);
             else add_q4_t(p + "attn_q.weight", H, NH * HD * 2);
-            add_f32_t(p + "attn_k.weight", {H, NKV * HD}, 0.5f);
-            add_f32_t(p + "attn_v.weight", {H, NKV * HD}, 0.5f);
+            add_f32_t(p + "attn_k.weight", {H, static_cast<uint64_t>(n_kv * HD)}, 0.5f);
+            add_f32_t(p + "attn_v.weight", {H, static_cast<uint64_t>(n_kv * HD)}, 0.5f);
             if (q4 == FixtureQ4::Prepacked || q4 == FixtureQ4::RowMajor) {
                 add_q4_t(p + "attn_output.weight", NH * HD, H);
             } else {
@@ -321,8 +329,8 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path, FixtureQ4 q4
 static void write_qwen4_proactive_fixture(const std::string & dir) {
     constexpr size_t page = 4096;
     const std::string full_path = dir + "/full.gguf";
-    write_synthetic_qwen4exp_gguf(full_path, FixtureQ4::None, true);
-    write_synthetic_qwen4exp_gguf(dir + "/hot.gguf", FixtureQ4::None, true, true);
+    write_synthetic_qwen4exp_gguf(full_path, {.q2_moe = true});
+    write_synthetic_qwen4exp_gguf(dir + "/hot.gguf", {.q2_moe = true, .compact = true});
     qc::GgufFile full;
     full.open(full_path);
     std::ofstream slab(dir + "/cold.slab", std::ios::binary);
@@ -502,7 +510,7 @@ static void test_qwen4_vk_stream_prefill() {
     for (int i = 0; i < B; ++i) tokens[i] = i + 4;
     qc::ThreadPool pool(2);
     for (FixtureQ4 layout : {FixtureQ4::RowMajor, FixtureQ4::Prepacked, FixtureQ4::PoolExhausted, FixtureQ4::Oversized}) {
-        write_synthetic_qwen4exp_gguf(path, layout);
+        write_synthetic_qwen4exp_gguf(path, {.q4 = layout});
         qc::GgufFile gguf;
         gguf.open(path);
         const bool oversized = layout == FixtureQ4::Oversized;
@@ -546,6 +554,203 @@ static void test_qwen4_vk_stream_prefill() {
     std::puts("[test] Qwen4 Vulkan opt-in, small-batch CPU parity and weight/scratch budget fallbacks passed");
 }
 
+static float check_vectors_near(const std::vector<float> & actual, const std::vector<float> & expected) {
+    assert(!actual.empty() && actual.size() == expected.size());
+    float max_error = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        assert(std::isfinite(actual[i]) && std::isfinite(expected[i]));
+        assert(near(actual[i], expected[i]));
+        max_error = std::max(max_error, std::fabs(actual[i] - expected[i]));
+    }
+    return max_error;
+}
+
+static void test_qwen4_nvfp4(const qc::GgufFile & gguf, qc::ThreadPool & pool, const std::string & dir) {
+    qc::EngineOptions opts;
+    opts.max_ctx = 160;
+    opts.deltanet_fused_l2 = false;
+    opts.kv_k8v4 = true;
+    qc::Qwen4ExpEngine k8v4(gguf, pool, opts);
+    assert(!opts.kv_nvfp4);
+    opts.kv_nvfp4 = true;
+    qc::Qwen4ExpEngine nvfp4(gguf, pool, opts);
+    qc::Qwen4ExpEngine restored(gguf, pool, opts);
+    assert(nvfp4.config().n_head / nvfp4.config().n_head_kv == 4);
+
+    std::vector<int32_t> prefix(127);
+    for (size_t i = 0; i < prefix.size(); ++i) prefix[i] = static_cast<int32_t>((i * 7) % 43 + 4);
+
+    // Compare unsplit decode with the batched causal scan on the same five tokens.
+    nvfp4.step_batch(prefix.data(), 4);
+    nvfp4.step(prefix[4]);
+    restored.step_batch(prefix.data(), 5);
+    check_vectors_near(nvfp4.last_hidden(), restored.last_hidden());
+    nvfp4.reset_state();
+    restored.reset_state();
+
+    // One group and 127 cached tokens exercise the split 4Q scan on the next decode.
+    k8v4.step_batch(prefix.data(), static_cast<int>(prefix.size()));
+    nvfp4.step_batch(prefix.data(), static_cast<int>(prefix.size()));
+    const auto prefix_logits = nvfp4.logits();
+    assert(prefix_logits != k8v4.logits());
+    assert(std::all_of(prefix_logits.begin(), prefix_logits.end(), [](float v) { return std::isfinite(v); }));
+
+    const std::string k8v4_path = dir + "/k8v4.slot";
+    const std::string nvfp4_path = dir + "/nvfp4.slot";
+    qc::Qwen4ExpEngine::Qwen4SlotSnapshot k8v4_snap, nvfp4_snap;
+    assert(k8v4.save_slot_mem(k8v4_snap, prefix));
+    assert(nvfp4.save_slot_mem(nvfp4_snap, prefix));
+    assert(k8v4.save_slot(k8v4_path, prefix));
+    assert(nvfp4.save_slot(nvfp4_path, prefix));
+    qc::Qwen4ExpEngine::Qwen4SlotHeader disk_hdr{};
+    assert(qc::Qwen4ExpEngine::peek_slot_header(nvfp4_path, disk_hdr));
+    assert(disk_hdr.version == 2 && std::memcmp(disk_hdr.magic, "Q4SLOT02", 8) == 0);
+    assert(disk_hdr.flags == nvfp4_snap.hdr.flags && disk_hdr.flags != k8v4_snap.hdr.flags);
+    std::ifstream k8v4_file(k8v4_path, std::ios::binary | std::ios::ate);
+    std::ifstream nvfp4_file(nvfp4_path, std::ios::binary | std::ios::ate);
+    assert(k8v4_file.good() && nvfp4_file.good());
+    // At dh=32 the two original blocks occupy 52 bytes and the four NVFP4 blocks 36 bytes.
+    assert(k8v4_file.tellg() - nvfp4_file.tellg() == static_cast<std::streamoff>(16 * prefix.size()));
+
+    std::vector<int32_t> tokens;
+    assert(restored.restore_slot(nvfp4_path, tokens, &prefix));
+    assert(tokens == prefix && restored.logits() == prefix_logits);
+    const auto k8v4_logits = k8v4.logits();
+    assert(!k8v4.restore_slot(nvfp4_path, tokens));
+    assert(!k8v4.restore_slot_mem(nvfp4_snap, tokens));
+    assert(!restored.restore_slot(k8v4_path, tokens));
+    assert(!restored.restore_slot_mem(k8v4_snap, tokens));
+    auto invalid_snapshot = nvfp4_snap;
+    invalid_snapshot.kv_nvfp4_v[0].pop_back();
+    assert(!restored.restore_slot_mem(invalid_snapshot, tokens));
+    // Appended data also invalidates the NVFP4 disk slot before the snapshot is installed.
+    {
+        std::ofstream out(nvfp4_path, std::ios::binary | std::ios::app);
+        out.put('x');
+        assert(out.good());
+    }
+    assert(!restored.restore_slot(nvfp4_path, tokens));
+    assert(tokens == prefix && k8v4.tok_history() == prefix && restored.tok_history() == prefix);
+    assert(k8v4.logits() == k8v4_logits && restored.logits() == prefix_logits);
+    assert(k8v4.pos() == static_cast<int>(prefix.size()) && restored.pos() == k8v4.pos());
+
+    const int32_t next = nvfp4.argmax_logit();
+    nvfp4.step(next);
+    const auto decode_logits = nvfp4.logits();
+    restored.step(next);
+    assert(restored.logits() == decode_logits);
+    assert(restored.restore_slot_mem(nvfp4_snap, tokens));
+    assert(tokens == prefix && restored.logits() == prefix_logits);
+    restored.step(next);
+    assert(restored.logits() == decode_logits);
+
+    // Accept node 2 and skip its sibling. The next decode must see the compacted K and V rows.
+    const int32_t proposed[] = {9, 45, 17};
+    const int parents[] = {-1, 0, 0};
+    const int accepted[] = {0, 2};
+    restored.begin_spec_verify_tree(3, parents);
+    restored.step_batch(proposed, 3, 0);
+    const auto tree_logits = restored.batch_logits()[2];
+    restored.commit_spec_verify_path(accepted, 2);
+    assert(restored.logits() == tree_logits);
+    const int32_t linear[] = {proposed[0], proposed[2]};
+    nvfp4.step_batch(linear, 2);
+    assert(restored.tok_history() == nvfp4.tok_history());
+    const float tree_error = check_vectors_near(restored.logits(), nvfp4.logits());
+    restored.step(10);
+    nvfp4.step(10);
+    const float tree_decode_error = check_vectors_near(restored.logits(), nvfp4.logits());
+
+    restored.reset_state();
+    assert(restored.pos() == 0 && restored.tok_history().empty());
+    restored.step_batch(prefix.data(), static_cast<int>(prefix.size()));
+    assert(restored.logits() == prefix_logits);
+
+    std::remove(k8v4_path.c_str());
+    std::remove(nvfp4_path.c_str());
+    std::printf("[test] NVFP4 GQA-4x prefill/unsplit decode%s, Q4SLOT02 disk/memory bit-exact round-trip, "
+                "K8V4 format rejection both ways, malformed slots, reset and tree compaction passed "
+                "(max tree errors %.3g/%.3g)\n",
+                pool.n_threads() > 1 ? "/split decode" : "", tree_error, tree_decode_error);
+}
+
+static void test_qwen4_deltanet_l2(const qc::GgufFile & gguf, qc::ThreadPool & pool) {
+    qc::EngineOptions opts;
+    opts.max_ctx = 64;
+    assert(!opts.deltanet_fused_l2);
+    qc::Qwen4ExpEngine reference(gguf, pool, opts);
+    opts.deltanet_fused_l2 = true;
+    qc::Qwen4ExpEngine fused(gguf, pool, opts);
+    const int dk = fused.config().ssm_d_state;
+    assert(!reference.deltanet_fused_l2_enabled());
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    assert(fused.deltanet_fused_l2_enabled() == (dk <= 128));
+#else
+    assert(!fused.deltanet_fused_l2_enabled());
+#endif
+
+    float max_logit_error = 0.0f;
+    float max_hidden_error = 0.0f;
+    auto compare_step = [&] {
+        max_logit_error = std::max(max_logit_error, check_vectors_near(fused.logits(), reference.logits()));
+        max_hidden_error = std::max(max_hidden_error, check_vectors_near(fused.last_hidden(), reference.last_hidden()));
+    };
+    auto compare_batch = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            const float logit_error = check_vectors_near(fused.batch_logits()[i], reference.batch_logits()[i]);
+            const float hidden_error = check_vectors_near(fused.batch_hidden()[i], reference.batch_hidden()[i]);
+            max_logit_error = std::max(max_logit_error, logit_error);
+            max_hidden_error = std::max(max_hidden_error, hidden_error);
+        }
+    };
+    // B=1 with both zero and populated state, then B>1 with interleaved Q/K/V/Z rows.
+    for (int32_t token : {4, 5, 6}) {
+        fused.step(token);
+        reference.step(token);
+        compare_step();
+    }
+    const int32_t batch[] = {7, 8, 9, 10, 11, 12};
+    fused.step_batch(batch, 6, 0);
+    reference.step_batch(batch, 6, 0);
+    compare_batch(6);
+
+    qc::Qwen4ExpEngine::Qwen4SlotSnapshot start, other;
+    assert(fused.save_slot_mem(start, fused.tok_history()));
+    assert(reference.save_slot_mem(other, reference.tok_history()));
+    // The FP16-state reference rounds after every token, while L2 retains FP32 across the batch.
+    assert((start.ssm_state != other.ssm_state) == fused.deltanet_fused_l2_enabled());
+    std::vector<int32_t> tokens;
+    assert(reference.restore_slot_mem(start, tokens));
+
+    for (int count : {1, 4}) {
+        const int32_t draft[] = {13, 14, 15, 16};
+        fused.begin_spec_verify(count);
+        reference.begin_spec_verify(count);
+        fused.step_batch(draft, count, 0);
+        reference.step_batch(draft, count, 0);
+        compare_batch(count);
+        const int accept = count == 1 ? 0 : 2;
+        fused.commit_spec_verify(accept);
+        reference.commit_spec_verify(accept);
+        qc::Qwen4ExpEngine::Qwen4SlotSnapshot state, expected;
+        assert(fused.save_slot_mem(state, fused.tok_history()));
+        assert(reference.save_slot_mem(expected, reference.tok_history()));
+        assert(fused.pos() == static_cast<int>(start.tokens.size()) + accept);
+        assert(state.tokens == expected.tokens && state.ssm_state == expected.ssm_state);
+        assert(state.ssm_conv_state == expected.ssm_conv_state);
+        if (accept == 0) {
+            assert(state.ssm_state == start.ssm_state && state.ssm_conv_state == start.ssm_conv_state);
+            assert(state.tokens == start.tokens && state.logits == start.logits);
+        }
+    }
+    fused.step(17);
+    reference.step(17);
+    compare_step();
+    std::printf("[test] DeltaNet L2 %s dk=%d, B=1/batch numerics and reject-all/partial speculative state passed "
+                "(max logit/hidden errors %.3g/%.3g)\n",
+                fused.deltanet_fused_l2_enabled() ? "FP16 A/B" : "fallback", dk, max_logit_error, max_hidden_error);
+}
+
 int main(int argc, char ** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-fixture") == 0) {
         write_synthetic_qwen4exp_gguf(argv[2]);
@@ -556,7 +761,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-stream-fixture") == 0) {
-        write_synthetic_qwen4exp_gguf(argv[2], FixtureQ4::Oversized);
+        write_synthetic_qwen4exp_gguf(argv[2], {.q4 = FixtureQ4::Oversized});
         return 0;
     }
     test_qwen4_expert_trace_and_proactive_moe();
@@ -1694,7 +1899,27 @@ int main(int argc, char ** argv) {
         std::remove(slot_path.c_str());
         std::remove(gguf_path.c_str());
         ::rmdir(dir);
-        std::puts("[test] Qwen4 disk and memory prefix slots, validation, drafter reset, tree state, and PLE LFU parity passed");
+        std::puts("[test] Qwen4 Q4SLOT01/02 K8V4 disk/memory prefix slots, validation, drafter reset, tree state, and PLE LFU parity passed");
+    }
+
+    {
+        char dir[] = "/tmp/qc_test_q4exp_onchip.XXXXXX";
+        assert(::mkdtemp(dir));
+        const std::string gguf_path = std::string(dir) + "/model.gguf";
+        write_synthetic_qwen4exp_gguf(gguf_path, {.n_kv = 1, .dk = 128});
+        qc::GgufFile gguf;
+        gguf.open(gguf_path);
+        qc::ThreadPool pool(2);
+        test_qwen4_nvfp4(gguf, pool, dir);
+        test_qwen4_deltanet_l2(gguf, pool);
+        const std::string wide_gguf_path = std::string(dir) + "/wide-deltanet.gguf";
+        write_synthetic_qwen4exp_gguf(wide_gguf_path, {.n_kv = 1, .dk = 160});
+        qc::GgufFile wide_gguf;
+        wide_gguf.open(wide_gguf_path);
+        test_qwen4_deltanet_l2(wide_gguf, pool);
+        std::remove(wide_gguf_path.c_str());
+        std::remove(gguf_path.c_str());
+        ::rmdir(dir);
     }
 
     // Test --router-fp16 Top-8 routing agreement >= 99.9% (E=128, H=2048, 2000 tokens)
