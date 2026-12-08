@@ -401,10 +401,16 @@ def parse_gguf_component_overrides(gguf_path: str) -> Dict[str, float]:
         13: 176.0 / 256.0,  # Q5_K
         14: 210.0 / 256.0,  # Q6_K
         15: 292.0 / 256.0,  # Q8_K
+        16: 66.0 / 256.0,   # IQ2_XXS
+        17: 74.0 / 256.0,   # IQ2_XS
+        19: 50.0 / 256.0,   # IQ1_S
+        29: 56.0 / 256.0,   # IQ1_M
         30: 2.0,            # BF16
         40: 36.0 / 64.0,    # NVFP4
         41: 18.0 / 128.0,   # Tarkh Q1_0
         42: 18.0 / 64.0,    # Tarkh Q2_0
+        64: 46.0 / 256.0,   # Tarkh IQ1_XS
+        65: 42.0 / 256.0,   # Tarkh IQ1_XXS
     }
     buckets = {
         "deltanet": 0.0,

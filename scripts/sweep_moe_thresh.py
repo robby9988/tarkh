@@ -45,8 +45,10 @@ DEFAULT_DOMAIN_PROMPTS: Dict[str, Dict[str, Any]] = {
 RE_GEN_IDS = re.compile(r"\[qwen4exp\]\s+gen_ids:\s*(.+)")
 RE_RUN_LINE = re.compile(
     r"\[qwen4exp(?:\+[^\]]+)?\]\s+run\s+\d+:\s+pp=([0-9.]+)\s+t/s.*?"
-    r"\|\s+tg=([0-9.]+)\s+t/s.*?(?:moe=([0-9.]+)ms)?(?:.*?\bk_avg=([0-9.]+))?"
+    r"\|\s+tg=([0-9.]+)\s+t/s"
 )
+RE_MOE_MS = re.compile(r"\bmoe=([0-9.]+)ms")
+RE_K_AVG = re.compile(r"\bk_avg=([0-9.]+)")
 RE_PPL = re.compile(r"\bppl=([0-9.]+)", re.I)
 
 
@@ -127,10 +129,10 @@ def parse_quanta_output(stdout: str) -> Tuple[List[float], List[float], List[flo
         if m_run:
             pps.append(float(m_run.group(1)))
             tgs.append(float(m_run.group(2)))
-            if m_run.group(3):
-                moes.append(float(m_run.group(3)))
-            if m_run.group(4):
-                k_avgs.append(float(m_run.group(4)))
+            if m_moe := RE_MOE_MS.search(line, m_run.end()):
+                moes.append(float(m_moe.group(1)))
+            if m_k_avg := RE_K_AVG.search(line, m_run.end()):
+                k_avgs.append(float(m_k_avg.group(1)))
         m_ppl = RE_PPL.search(line)
         if m_ppl:
             ppl = float(m_ppl.group(1))
