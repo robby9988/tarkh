@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../tools/expert_repack/proactive_expert_engine.hpp"
 #include "batch_kernels.hpp"
 #include "bpe.hpp"
 #include "gguf.hpp"
@@ -12,6 +13,7 @@
 #include "speculate.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -517,9 +519,17 @@ public:
             }
         }
         init_ram_reservation();
+        if (!opts_.proactive_moe_slab_path.empty()) init_proactive_moe();
+        if (!opts_.dump_expert_trace_path.empty()) {
+            expert_trace_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(cfg_.n_layer) * cfg_.n_expert);
+        }
     }
 
     ~Qwen4ExpEngine() {
+        if (!write_expert_trace()) {
+            std::fprintf(stderr, "quanta_core [qwen4exp] could not write expert trace to %s\n",
+                         opts_.dump_expert_trace_path.c_str());
+        }
         exp_cache_.shutdown();
         for (auto & kv : packed_q4_) {
             if (kv.second.vk_uma.buf) vk_.free_uma(kv.second.vk_uma);
@@ -536,6 +546,27 @@ public:
     int expert_cache_slots() const { return exp_cache_.num_slots(); }
     int expert_cache_mib() const { return exp_cache_.budget_mib(); }
     const Qwen4ExpertSlabCache::Stats & expert_cache_stats() const { return exp_cache_.stats(); }
+    tarkh::proactive::ProactiveStats proactive_moe_stats() const {
+        return proactive_moe_ ? proactive_moe_->snapshot_stats() : tarkh::proactive::ProactiveStats{};
+    }
+
+    // Export cumulative route counts, including work performed during speculative verification.
+    bool write_expert_trace() const {
+        if (!expert_trace_) return true;
+        FILE * fp = std::fopen(opts_.dump_expert_trace_path.c_str(), "w");
+        if (!fp) return false;
+        bool ok = std::fputs("layer,expert_id,count\n", fp) >= 0;
+        for (int l = 0; ok && l < cfg_.n_layer; ++l) {
+            for (int e = 0; e < cfg_.n_expert; ++e) {
+                const auto count = expert_trace_[static_cast<size_t>(l) * cfg_.n_expert + e].load(std::memory_order_relaxed);
+                if (count != 0 && std::fprintf(fp, "%d,%d,%llu\n", l, e, static_cast<unsigned long long>(count)) < 0) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        return std::fclose(fp) == 0 && ok;
+    }
 
     struct LatinCodecStats {
         int kept_tokens = 0;
@@ -1073,7 +1104,7 @@ public:
     }
 
     static bool peek_slot_header(const std::string & path, Qwen4SlotHeader & hdr) {
-        SlotFile fp(std::fopen(path.c_str(), "rb"));
+        OwnedFile fp(std::fopen(path.c_str(), "rb"));
         return fp && std::fread(&hdr, sizeof(hdr), 1, fp.get()) == 1 && slot_version_valid(hdr);
     }
 
@@ -1162,7 +1193,7 @@ public:
 
     bool restore_slot(const std::string & path, std::vector<int32_t> & tokens,
                       const std::vector<int32_t> * expected_prefix = nullptr) {
-        SlotFile fp(std::fopen(path.c_str(), "rb"));
+        OwnedFile fp(std::fopen(path.c_str(), "rb"));
         if (!fp) return false;
         Qwen4SlotSnapshot snap;
         auto & h = snap.hdr;
@@ -1228,6 +1259,7 @@ public:
             }
 
             // Token Mixer
+            if (proactive_moe_) proactive_moe_->on_layer_attention_start(l, cur_.data());
             auto t1 = Clock::now();
             if (ly.is_recr) {
                 run_deltanet_step(l, ly, cur_.data(), block_out_.data());
@@ -1363,6 +1395,9 @@ public:
                 }
 
                 // Token mixer (Batched Fused DeltaNet & Online GQA-4 FlashAttention!)
+                if (proactive_moe_) {
+                    proactive_moe_->on_layer_attention_start(l, cur_b + static_cast<size_t>(B - 1) * H);
+                }
                 if (ly.is_recr) {
                     run_deltanet_batch(l, ly, B, cur_b, out_b);
                 } else {
@@ -1458,10 +1493,10 @@ public:
     }
 
 private:
-    struct CloseSlotFile {
+    struct CloseFile {
         void operator()(FILE * fp) const { std::fclose(fp); }
     };
-    using SlotFile = std::unique_ptr<FILE, CloseSlotFile>;
+    using OwnedFile = std::unique_ptr<FILE, CloseFile>;
     static constexpr uint32_t kSlotK8V4 = 1u << 0;
     static constexpr uint32_t kSlotPle = 1u << 1;
     static constexpr uint32_t kSlotFp16State = 1u << 2;
@@ -2053,6 +2088,9 @@ private:
     std::vector<float> router_logits_, pf_logits_, exp_outs_, moe_had_x_;
     RssAnonPinArena dense_pin_arena_;
     Qwen4ExpertSlabCache exp_cache_;
+    std::unique_ptr<std::atomic<uint64_t>[]> expert_trace_;
+    OwnedFile proactive_slab_; // Outlives the worker using its fd.
+    std::unique_ptr<tarkh::proactive::ProactiveExpertEngine> proactive_moe_;
     std::vector<BlockQ8_0> moe_had_q8_;
     std::vector<BlockQ8_K> moe_had_q8k_;
     std::vector<std::vector<float>> exp_tg_, exp_tu_, exp_tmid_;
@@ -2187,6 +2225,8 @@ private:
             if (output_ && output_ != tok_embd_) pin_one(output_);
         }
 
+        if (!opts_.proactive_moe_slab_path.empty()) return;
+
         // Evict routed expert file-cache pages FIRST so MemAvailable reflects true free RAM!
         if (gguf_.fd() >= 0 && (opts_.expert_cache_mib > 0 || reserve_mib > 0)) {
             for (int l = 0; l < cfg_.n_layer; ++l) {
@@ -2211,6 +2251,107 @@ private:
         if (slab_mib > 0 && gguf_.fd() >= 0) {
             exp_cache_.init(gguf_, cfg_.n_layer, cfg_.n_expert, layers_, slab_mib, opts_.io_threads,
                             opts_.use_tmac, cfg_.n_ff_exp, cfg_.n_embd);
+        }
+    }
+
+    void init_proactive_moe() {
+        using namespace tarkh::proactive;
+        if (opts_.expert_cache_mib > 0) {
+            throw std::invalid_argument("--proactive-moe-slab cannot be combined with --expert-cache-mib");
+        }
+        const int H = cfg_.n_embd, MI = cfg_.n_ff_exp, E = cfg_.n_expert, L = cfg_.n_layer;
+        const int K = cfg_.n_expert_used;
+        if (H <= 0 || MI <= 0 || H % 64 != 0 || MI % 64 != 0 ||
+            E <= 0 || E > 65536 || L <= 0 || L > 65536 || K <= 0 || K > std::min(E, 16)) {
+            throw std::invalid_argument("unsupported Qwen4 expert dimensions for a proactive MoE slab");
+        }
+        const auto & path = opts_.proactive_moe_slab_path;
+        proactive_slab_.reset(std::fopen(path.c_str(), "rb"));
+        if (!proactive_slab_) throw std::runtime_error("cannot open proactive MoE slab " + path);
+        FILE * fp = proactive_slab_.get();
+        const int fd = ::fileno(fp);
+        char magic[8];
+        std::array<uint32_t, 4> dims;
+        const std::array<uint32_t, 4> expected_dims{uint32_t(L), uint32_t(E), uint32_t(H), uint32_t(MI)};
+        const size_t n_keys = static_cast<size_t>(L) * E;
+        std::vector<uint8_t> cold_bits((n_keys + 7) / 8);
+        if (std::fread(magic, 1, sizeof(magic), fp) != sizeof(magic) ||
+            std::memcmp(magic, "TQ4SLAB1", sizeof(magic)) != 0 ||
+            std::fread(dims.data(), sizeof(uint32_t), dims.size(), fp) != dims.size() || dims != expected_dims ||
+            std::fread(cold_bits.data(), 1, cold_bits.size(), fp) != cold_bits.size()) {
+            throw std::runtime_error("invalid proactive MoE slab header or model dimensions in " + path);
+        }
+        const auto is_cold = [&](int layer, int expert) {
+            const size_t id = static_cast<size_t>(layer) * E + expert;
+            return (cold_bits[id / 8] & (1u << (id % 8))) != 0;
+        };
+        const auto align4k = [](uint64_t bytes) { return (bytes + 4095) & ~uint64_t(4095); };
+        const size_t slice_bytes = expert_slice_bytes(H, MI, QuantType::Q2_0);
+        const size_t expert_bytes = 3 * slice_bytes;
+        const uint64_t stride = align4k(expert_bytes);
+        uint64_t offset = align4k(sizeof(magic) + sizeof(dims) + cold_bits.size());
+        size_t cold_count = 0;
+        int max_layer_cold = 0;
+        for (int l = 0; l < L; ++l) {
+            int layer_cold = 0;
+            for (int e = 0; e < E; ++e) layer_cold += is_cold(l, e);
+            cold_count += layer_cold;
+            max_layer_cold = std::max(max_layer_cold, layer_cold);
+
+            const auto & ly = layers_[l];
+            const uint64_t stored = ly.ffn_gate_exps->ne[2];
+            const auto valid_experts = [&](const TensorInfo & t, int cols, int rows) {
+                return t.type == TensorType::Q2_0 && t.n_dims == 3 &&
+                       t.ne[0] == static_cast<uint64_t>(cols) && t.ne[1] == static_cast<uint64_t>(rows) &&
+                       t.ne[2] == stored;
+            };
+            if (ly.ffn_gate_inp->type != TensorType::F32 ||
+                ly.ffn_gate_inp->ne[0] != static_cast<uint64_t>(H) || ly.ffn_gate_inp->ne[1] != static_cast<uint64_t>(E) ||
+                (stored != static_cast<uint64_t>(E) && stored != static_cast<uint64_t>(E - layer_cold)) ||
+                !valid_experts(*ly.ffn_gate_exps, H, MI) || !valid_experts(*ly.ffn_up_exps, H, MI) ||
+                !valid_experts(*ly.ffn_down_exps, MI, H)) {
+                throw std::runtime_error("proactive MoE requires an F32 router and matching Q2_0 expert tensors");
+            }
+        }
+        struct stat st {};
+        if (cold_count == 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            static_cast<uint64_t>(st.st_size) != offset + cold_count * stride) {
+            throw std::runtime_error("invalid proactive MoE slab payload size in " + path);
+        }
+
+        ProactiveEngineConfig config;
+        config.n_layer = L;
+        config.n_expert = E;
+        config.n_expert_used = K;
+        config.n_embd = H;
+        config.n_ff_exp = MI;
+        config.control_plane_cpu_core = opts_.proactive_moe_cpu;
+        if (opts_.proactive_moe_skip_thresh >= 0.0f) {
+            config.adaptive_skip_weight_thresh = opts_.proactive_moe_skip_thresh;
+        }
+        const size_t min_slots = std::min(cold_count, static_cast<size_t>(std::min(K, max_layer_cold) + (L > 1)));
+        const size_t budget = static_cast<size_t>(std::max(0, opts_.proactive_moe_cache_mib)) * 1024u * 1024u;
+        if (budget / expert_bytes < min_slots) {
+            throw std::invalid_argument("--proactive-moe-cache-mb is too small for routed experts and one in-flight prefetch");
+        }
+        config.max_cold_cache_bytes = std::min(budget, cold_count * expert_bytes);
+        proactive_moe_ = std::make_unique<ProactiveExpertEngine>(config, nullptr);
+        for (int l = 0; l < L; ++l) {
+            const auto & ly = layers_[l];
+            proactive_moe_->predictor().set_layer_router_weights(l, reinterpret_cast<const float *>(ly.ffn_gate_inp->data));
+            const bool compact = ly.ffn_gate_exps->ne[2] != static_cast<uint64_t>(E);
+            int hot_index = 0;
+            for (int e = 0; e < E; ++e) {
+                if (is_cold(l, e)) {
+                    proactive_moe_->register_cold_expert(l, e, {fd, offset, 0, 0, slice_bytes, true});
+                    offset += stride;
+                } else {
+                    const size_t pos = static_cast<size_t>(compact ? hot_index : e) * slice_bytes;
+                    proactive_moe_->register_hot_expert(l, e, ly.ffn_gate_exps->data + pos,
+                                                        ly.ffn_up_exps->data + pos, ly.ffn_down_exps->data + pos);
+                    ++hot_index;
+                }
+            }
         }
     }
 
@@ -4603,10 +4744,8 @@ private:
     void run_moe_step(int l, const Qwen4Layer & ly, const float * x, float * out, int next_pf_l = -1) {
         using Clock = std::chrono::steady_clock;
         const int H = cfg_.n_embd;
-        const int MI = cfg_.n_ff_exp;
         const int E = cfg_.n_expert;
         const int K = cfg_.n_expert_used;
-        const bool q2_sym = cfg_.q2_sym;
 
         auto tr0 = Clock::now();
         // Parallel Router (F32 [E, H] -> 6-core parallel instead of Core-0 bottleneck!)
@@ -4646,6 +4785,45 @@ private:
             }
         }
         prof_.router_ms += std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+        if (expert_trace_) record_expert_trace(l, top_e, K_act);
+        run_moe_experts(l, ly, x, out, next_pf_l, top_e, top_w, K_act);
+    }
+
+    void record_expert_trace(int l, const int * experts, int count) {
+        auto * counts = expert_trace_.get() + static_cast<size_t>(l) * cfg_.n_expert;
+        for (int k = 0; k < count; ++k) counts[experts[k]].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void run_moe_experts(int l, const Qwen4Layer & ly, const float * x, float * out,
+                         int next_pf_l, const int * top_e, float * top_w, int K_act) {
+        using Clock = std::chrono::steady_clock;
+        const int H = cfg_.n_embd;
+        const int MI = cfg_.n_ff_exp;
+        const bool q2_sym = cfg_.q2_sym;
+
+        using tarkh::proactive::ResolvedExpert;
+        const ResolvedExpert * resolved_weights[16];
+        const ResolvedExpert * const * proactive_weights = nullptr;
+        std::optional<tarkh::proactive::ScopedExpertBatch> lease;
+        if (proactive_moe_) {
+            lease.emplace(proactive_moe_->resolve_layer_experts(
+                l, std::span<const int>(top_e, K_act), std::span<const float>(top_w, K_act)));
+            if (!lease->complete()) {
+                throw std::runtime_error("could not resolve proactive MoE weights at layer " + std::to_string(l));
+            }
+            // Preserve router order for the weighted sum even when cache hits and misses resolve out of order.
+            const auto & experts = lease->experts();
+            int kept = 0;
+            for (int k = 0; k < K_act; ++k) {
+                const auto found = std::find_if(experts.begin(), experts.end(),
+                                                [&](const auto & e) { return e.expert_id == top_e[k]; });
+                if (found == experts.end()) continue; // SmallTide skipped an uncached cold expert.
+                resolved_weights[kept] = &*found;
+                top_w[kept++] = found->weight;
+            }
+            K_act = kept;
+            proactive_weights = resolved_weights;
+        }
 
         // Quantize input x ONCE for all active experts + shared expert!
         const bool had_gu = !ly.had_in_signs.empty();
@@ -4795,6 +4973,9 @@ private:
                     if (!exp_ready[k]) exp_cache_.wait_ready(sl);
                     gp = exp_cache_.slot_gate(sl);
                     up = exp_cache_.slot_up(sl);
+                } else if (proactive_weights) {
+                    gp = proactive_weights[k]->data;
+                    up = proactive_weights[k]->up;
                 } else {
                     const int eid = top_e[k];
                     gp = ly.ffn_gate_exps->data + static_cast<size_t>(eid) * g_slice;
@@ -4829,6 +5010,7 @@ private:
         const uint8_t * dp_ptrs[16];
         for (int k = 0; k < K_act; ++k) {
             if (exp_slot[k] >= 0) dp_ptrs[k] = exp_cache_.slot_down(exp_slot[k]);
+            else if (proactive_weights) dp_ptrs[k] = proactive_weights[k]->down;
             else                  dp_ptrs[k] = ly.ffn_down_exps->data + static_cast<size_t>(top_e[k]) * d_slice;
             float * tmid = exp_tmid_[k].data();
             if (had_dn) hadamard_rotate_128(tmid, ly.had_mid_signs.data(), tmid, MI);
@@ -4903,7 +5085,7 @@ private:
         if (n_pinned > 0) exp_cache_.release_pin_batch(pinned_slots, n_pinned);
         prof_.moe_gate_up_ms += std::chrono::duration<double, std::milli>(Clock::now() - tm0).count();
         prof_.experts_used += K_act;
-        prof_.experts_total += E;
+        prof_.experts_total += cfg_.n_expert;
     }
 
     // Wave 8/9/11: Zero-Malloc Grouped MoE Prefill/Verify (Q2_0 i8mm SMMLA & Q1_0 + RssAnon LRU Slab Cache!) + Async Adreno 750 Shared-Expert Co-Execution!
@@ -4923,7 +5105,8 @@ private:
         const int MI = cfg_.n_ff_exp;
         const int E = cfg_.n_expert;
         const int K = cfg_.n_expert_used;
-        std::memset(out_b, 0, static_cast<size_t>(B) * H * sizeof(float));
+        const bool grouped = !proactive_moe_;
+        if (grouped) std::memset(out_b, 0, static_cast<size_t>(B) * H * sizeof(float));
 
         // 0. Async Adreno 750 Vulkan Co-Execution: submit ffn_gate_shexp to GPU BEFORE the 6-core CPU MoE loop!
         bool vk_sh_gate_inflight = false;
@@ -4932,7 +5115,7 @@ private:
         float * sg_b = ba_.sg_b.data();
         float * su_b = ba_.su_b.data();
         float * so_b = ba_.so_b.data();
-        if (has_shexp && B >= 8 && B <= 64 && (SI & 3) == 0 && ly.ffn_gate_shexp->type == TensorType::Q4_0) {
+        if (grouped && has_shexp && B >= 8 && B <= 64 && (SI & 3) == 0 && ly.ffn_gate_shexp->type == TensorType::Q4_0) {
             const PackedQ4Slot * psg = find_packed_q4(ly.ffn_gate_shexp);
             if (psg && psg->vk_uma.buf) {
                 for (int t = 0; t < B; ++t) {
@@ -4960,20 +5143,22 @@ private:
             pool_.parallel_steal(B, 1, [&](int t0, int t1) {
                 std::vector<float> l_rlog(static_cast<size_t>(E));
                 std::vector<float> l_had;
-                if (had_gu) l_had.resize(static_cast<size_t>(H));
+                if (grouped && had_gu) l_had.resize(static_cast<size_t>(H));
                 for (int t = t0; t < t1; ++t) {
                     const float * x = cur_b + static_cast<size_t>(t) * H;
-                    BlockQ8_0 * q8_t = all_q8 + static_cast<size_t>(t) * (H / 32);
-                    const float * x_eff = x;
-                    if (had_gu) {
-                        hadamard_rotate_128(x, ly.had_in_signs.data(), l_had.data(), H);
-                        x_eff = l_had.data();
-                    }
-                    if (use_tmac) {
-                        prepare_tmac_q2_64(x_eff, all_tmac + static_cast<size_t>(t) * (H / 64), H, q2_sym);
-                    } else {
-                        quantize_q8_0(x_eff, q8_t, H);
-                        if (gu_q2) prepare_q8_0_64(q8_t, all_pre + static_cast<size_t>(t) * (H / 64), H);
+                    if (grouped) {
+                        BlockQ8_0 * q8_t = all_q8 + static_cast<size_t>(t) * (H / 32);
+                        const float * x_eff = x;
+                        if (had_gu) {
+                            hadamard_rotate_128(x, ly.had_in_signs.data(), l_had.data(), H);
+                            x_eff = l_had.data();
+                        }
+                        if (use_tmac) {
+                            prepare_tmac_q2_64(x_eff, all_tmac + static_cast<size_t>(t) * (H / 64), H, q2_sym);
+                        } else {
+                            quantize_q8_0(x_eff, q8_t, H);
+                            if (gu_q2) prepare_q8_0_64(q8_t, all_pre + static_cast<size_t>(t) * (H / 64), H);
+                        }
                     }
 
                     route_rows(l, *ly.ffn_gate_inp, H, 0, E, x, l_rlog.data());
@@ -5080,6 +5265,18 @@ private:
                 }
             }
         }
+
+        if (!grouped) {
+            // Lease only one token's weights at a time so prefill doesn't pin a full layer's cold working set.
+            for (int t = 0; t < B; ++t) {
+                const int * te = top_e_all + t * K;
+                const int ka = top_k_act[t];
+                if (expert_trace_) record_expert_trace(l, te, ka);
+                run_moe_experts(l, ly, cur_b + static_cast<size_t>(t) * H, out_b + static_cast<size_t>(t) * H,
+                                -1, te, top_w_all + t * K, ka);
+            }
+            return;
+        }
         for (int t = 0; t < B; ++t) {
             const int * te = top_e_all + t * K;
             for (int k = 0; k < top_k_act[t]; ++k) ba_.exp_counts[te[k]] += 1;
@@ -5095,6 +5292,12 @@ private:
             ba_.exp_counts[e] = ba_.exp_offsets[e]; // reuse as write cursor
         }
         ba_.exp_offsets[E] = running;
+        if (expert_trace_) {
+            auto * counts = expert_trace_.get() + static_cast<size_t>(l) * E;
+            for (const int e : ba_.active_exps) {
+                counts[e].fetch_add(ba_.exp_offsets[e + 1] - ba_.exp_offsets[e], std::memory_order_relaxed);
+            }
+        }
         int tok_slot[68 * 16];
         for (int t = 0; t < B; ++t) {
             const int * te = top_e_all + t * K;

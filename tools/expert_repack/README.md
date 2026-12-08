@@ -2,7 +2,7 @@
 
 Target platform: **OnePlus Ace 5 Pro** (Qualcomm Snapdragon 8 Elite / **SM8750**, **16 GB LPDDR5X**, **UFS 4.0 ~4.0 GB/s**).
 
-This directory contains a standalone, zero-conflict prototype for transforming passive on-demand MoE cold-expert paging into **active, precision-guarded lookahead supply** using SM8750's asymmetric dual-cluster CPU topology, alongside an exact 16 GB RAM budget ledger for 128E Dual-Precision and 256E SmallTide upgrades.
+This directory contains the Qwen4Exp proactive cold-expert engine, its standalone tests, and a 16 GB RAM budget ledger for the 128E Dual-Precision and 256E SmallTide recipes. Qwen4Exp enables routing traces and proactive prefetch independently through CLI flags.
 
 ---
 
@@ -51,26 +51,46 @@ g++ -std=c++20 -O3 -Wall -Wextra -Itools/expert_repack \
 /tmp/test_proactive_expert_engine
 ```
 
-### Run Expert Heat Profiler & RAM Ledger
+### Collect Routing Counts and Generate the Placement Manifest
+
 ```bash
+quanta_core --model model-256e.gguf --prompt-ids 785,3974,13876 \
+    --decode 32 --repeats 1 --no-spec --dump-expert-trace /tmp/qwen4-routes.csv
+
 python3 tools/expert_repack/profile_experts.py \
+    --trace-256 /tmp/qwen4-routes.csv \
     --cold-cache-mib 256 \
     --output-manifest /tmp/expert_placement_manifest.json
 ```
-To use real calibration traces instead of Zipfian simulation, pass `--trace-128 <trace.csv>` or `--trace-256 <trace.csv>` (CSV columns: `layer,expert_id,count`).
+
+Replace the example token IDs with your calibration input and use `--trace-128` for a 128E model. The CSV contains `layer,expert_id,count` rows for prefill and decode, including speculative verification when enabled. The counts reflect the selected routes after regular MoE pruning and before SmallTide skips. Qwen4Exp writes cumulative counts when the engine is destroyed on clean exit. The profiler uses a Zipfian simulation for a recipe when its trace argument is omitted.
 
 ---
 
-## 4. Offline Repacking Pipeline & Tarkh Integration Roadmap
+## 4. Offline Repacking and Runtime Integration
 
 ### Offline Repack Workflow
-1. **Collect Routing Calibration Trace**: Run 10k–50k representative Chinese/English/Code/Math tokens through Tarkh and log per-layer expert selection counts (`layer,expert_id,count`).
-2. **Generate Placement Manifest**: Run `profile_experts.py --trace-256 ... --output-manifest manifest.json` to partition each layer into Hot vs Cold (or `Q4_0` vs `Q2_0` for Recipe A).
-3. **Repack GGUF Storage**:
-   - *Recipe A*: Requantize `blk.<l>.ffn_{gate,up,down}_exps.weight` hot expert slices to `Q4_0` (splitting into `ffn_*_exps_hot.weight` + `ffn_*_exps_cold.weight` with an index remap table) and upgrade sensitive tensors (`hc_*`, `*_shexp`, `blk.{0,1,38,39}.attn_qkv_gate/ssm_out`) to `Q8_0`/`Q6_K`.
-   - *Recipe B*: Keep 128 hot experts per layer in the primary `mmap` GGUF and pack the 128 cold experts per layer into a contiguous 4.22 GiB UFS 4.0 slab (`[gate|up|down]` = 864 KiB aligned to 4 KiB pages for single-`pread` / single-`io_uring` SQE fetch).
 
-### Integration Roadmap into `quanta_core/qwen4exp.hpp` (Future PR)
-1. **Stage 1 (Control-Plane Hook)**: Instantiate `ProactiveExpertEngine` inside `Qwen4ExpEngine` pinned to SM8750 Prime core (`control_plane_cpu_core = 6` or `7`). Call `on_layer_attention_start(l, cur_.data())` right before `run_deltanet_step` / `run_full_attn_step`.
-2. **Stage 2 (MoE Resolution)**: In `run_moe_step`, pass router top-8 `(top_e, top_w)` to `resolve_layer_experts(l, ...)` using RAII `ScopedExpertBatch`, feeding resolved pointers directly into the existing `pool_.parallel_steal` GEMV loop.
-3. **Stage 3 (`io_uring` Upgrade)**: Enable `-DTARKH_HAS_LIBURING` on Android 14+ kernels to replace blocking `pread` syscalls inside `IoUringReaderHook` with batched `IORING_OP_READ` SQEs.
+1. Collect representative Chinese, English, code and math routes with `--dump-expert-trace`.
+2. Generate a placement manifest with `profile_experts.py`. Recipe A provides the IDs of the 32 `Q4_0` candidates per layer. Recipe B provides both the hot and cold expert IDs for each layer.
+3. Assemble the Recipe B GGUF and slab from the same weights. Keep the F32 router rows and `expert_count` in global expert ID order. Store compact hot `blk.<l>.ffn_{gate,up,down}_exps.weight` Q2_0 slices in ascending ID order within each layer, with the tensors' third dimension set to the hot count. The runtime also accepts a full Q2_0 GGUF whose expert slices are indexed by global ID.
+
+#### Recipe B slab format
+
+| Region | Layout |
+|---|---|
+| Header | Eight magic bytes `TQ4SLAB1`, then four little-endian `uint32` values for `n_layer`, `n_expert`, `n_embd`, `n_ff_exp`, in that order |
+| Cold expert bitmap | `ceil(n_layer * n_expert / 8)` bytes. Bit `(layer * n_expert + expert_id) % 8` within its byte is set for each cold expert in `recipe_b_256e_ufs_cold_experts`. |
+| Header padding | Zero bytes to the next 4 KiB boundary |
+| Expert records | In ascending `(layer, expert_id)` order for set bits, raw Q2_0 `[gate][up][down]` slices, each record zero-padded to 4 KiB. At 2048×512 this is 864 KiB per record. |
+
+### Qwen4Exp Hooks
+
+```bash
+quanta_core --model model-256e-hot.gguf --proactive-moe-slab experts.slab \
+    --proactive-moe-cache-mb 256 --proactive-moe-cpu -1 --proactive-moe-skip-thresh 0.06
+```
+
+1. **Stage 1 is wired.** Before attention or DeltaNet, `ProactiveExpertEngine` predicts the next layer's routing and queues reads for uncached cold experts. A batch uses its last token for lookahead. The default top-3 cap (hard maximum 4) and 0.08 confidence gate still apply. `--proactive-moe-cpu` selects a Linux/Android I/O worker core, with `-1` leaving placement to the OS.
+2. **Stage 2 is wired.** Actual routing resolves hot GGUF and cold slab pointers held by `ScopedExpertBatch` during GEMV. The batched path keeps its routing decisions and leases cold weights one token at a time. Once four experts are ready for compute, SmallTide can skip low-weight uncached cold experts and renormalize the survivors. Set `--proactive-moe-skip-thresh 0` to disable skipping. The cold cache defaults to a 256 MiB cap and requires space for one token's cold experts plus one in-flight read. Use either this cache or the legacy `--expert-cache-mib`.
+3. **Stage 3 remains planned.** The production reader uses `pread`. The `io_uring` upgrade is tracked separately.

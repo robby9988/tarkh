@@ -7,6 +7,7 @@
 #include "qwen4exp.hpp"
 #include "speculate.hpp"
 
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -20,8 +21,11 @@ static bool near(float a, float b, float tol = 1e-3f) {
 }
 
 
+// The Q2 fixture routes to experts 0..4. Some cold IDs are interleaved with hot IDs.
+static constexpr uint8_t qwen4_cold_masks[] = {0x22, 0x0c};
+
 // Minimal synthetic GGUF v3 writer for testing Qwen4ExpEngine (DeltaNet + FullAttn + PLE + MoE + Slot Cache)
-static void write_synthetic_qwen4exp_gguf(const std::string & path) {
+static void write_synthetic_qwen4exp_gguf(const std::string & path, bool q2_moe = false, bool compact = false) {
     struct KvEntry {
         std::string key;
         uint32_t vtype;
@@ -42,7 +46,8 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path) {
 
     constexpr int L = 2; // layer 0: DeltaNet recurrent, layer 1: FullAttn + PLE
     constexpr int H = 64, NH = 4, NKV = 2, HD = 32, NROT = 16;
-    constexpr int MI = 64, SI = 64, E = 4, K = 2, HC = 2, LR = 32;
+    constexpr int MI = 64, SI = 64, HC = 2, LR = 32;
+    const int E = q2_moe ? 6 : 4, K = q2_moe ? 5 : 2;
     constexpr int DK = 32, NG = 2, NV = 4, CK = 4, V = 64;
     constexpr int HC_DIM = HC * H;
     constexpr int K_DIM = NG * DK;
@@ -199,10 +204,30 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path) {
             add_f32_t(p + "ple_conv1d.weight", {4, HC_DIM}, 0.5f);
         }
 
-        add_f32_t(p + "ffn_gate_inp.weight", {H, E}, 1.0f);
-        add_f32_t(p + "ffn_gate_exps.weight", {H, MI, E}, 0.5f);
-        add_f32_t(p + "ffn_up_exps.weight", {H, MI, E}, 0.5f);
-        add_f32_t(p + "ffn_down_exps.weight", {MI, H, E}, 0.5f);
+        add_f32_t(p + "ffn_gate_inp.weight", {H, static_cast<uint64_t>(E)}, q2_moe ? 0.0f : 1.0f);
+        auto add_experts = [&](const std::string & name, int cols, int rows) {
+            std::vector<uint64_t> dims {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows), static_cast<uint64_t>(E)};
+            if (!q2_moe) {
+                add_f32_t(name, std::move(dims), 0.5f);
+                return;
+            }
+            if (compact) dims[2] -= std::popcount(qwen4_cold_masks[l]);
+            TensorEntry te{name, std::move(dims), static_cast<uint32_t>(qc::TensorType::Q2_0), {}};
+            for (int e = 0; e < E; ++e) {
+                const bool stored = !compact || !(qwen4_cold_masks[l] & (1u << e));
+                for (int i = 0; i < cols * rows / 64; ++i) {
+                    qc::BlockQ2_0 block{};
+                    block.d = qc::fp32_to_fp16(0.03f + e * 0.006f);
+                    for (auto & v : block.qs) v = static_cast<uint8_t>(g_rng());
+                    const auto * bytes = reinterpret_cast<const uint8_t *>(&block);
+                    if (stored) te.bytes.insert(te.bytes.end(), bytes, bytes + sizeof(block));
+                }
+            }
+            tensors.push_back(std::move(te));
+        };
+        add_experts(p + "ffn_gate_exps.weight", H, MI);
+        add_experts(p + "ffn_up_exps.weight", H, MI);
+        add_experts(p + "ffn_down_exps.weight", MI, H);
         add_f32_t(p + "ffn_gate_inp_shexp.weight", {H}, 0.5f);
         add_f32_t(p + "ffn_gate_shexp.weight", {H, SI}, 0.5f);
         add_f32_t(p + "ffn_up_shexp.weight", {H, SI}, 0.5f);
@@ -259,11 +284,118 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path) {
     std::fclose(fp);
 }
 
+static void write_qwen4_proactive_fixture(const std::string & dir) {
+    constexpr size_t page = 4096;
+    const std::string full_path = dir + "/full.gguf";
+    write_synthetic_qwen4exp_gguf(full_path, true);
+    write_synthetic_qwen4exp_gguf(dir + "/hot.gguf", true, true);
+    qc::GgufFile full;
+    full.open(full_path);
+    std::ofstream slab(dir + "/cold.slab", std::ios::binary);
+    slab.write("TQ4SLAB1", 8);
+    const uint32_t dims[] = {2, 6, 64, 64};
+    slab.write(reinterpret_cast<const char *>(dims), sizeof(dims));
+    const uint16_t cold_bits = qwen4_cold_masks[0] | (static_cast<uint16_t>(qwen4_cold_masks[1]) << 6);
+    slab.put(static_cast<char>(cold_bits & 0xff));
+    slab.put(static_cast<char>(cold_bits >> 8));
+    const char padding[page] = {};
+    slab.write(padding, page - 8 - sizeof(dims) - sizeof(cold_bits));
+    for (int l = 0; l < 2; ++l) {
+        const auto prefix = "blk." + std::to_string(l) + ".ffn_";
+        for (int e = 0; e < 6; ++e) {
+            if (!(qwen4_cold_masks[l] & (1u << e))) continue;
+            size_t written = 0;
+            for (const char * matrix : {"gate", "up", "down"}) {
+                const auto & tensor = full.require(prefix + matrix + "_exps.weight");
+                const size_t bytes = tensor.slice_bytes();
+                slab.write(reinterpret_cast<const char *>(tensor.data + e * bytes), bytes);
+                written += bytes;
+            }
+            slab.write(padding, page - written);
+        }
+    }
+    slab.close();
+    assert(slab.good());
+}
+
+static void test_qwen4_expert_trace_and_proactive_moe() {
+    char tmp[] = "/tmp/qc_test_proactive.XXXXXX";
+    assert(::mkdtemp(tmp));
+    const std::string dir = tmp;
+    const std::string trace_path = dir + "/routing.csv";
+    write_qwen4_proactive_fixture(dir);
+    {
+        qc::GgufFile full, hot;
+        full.open(dir + "/full.gguf");
+        hot.open(dir + "/hot.gguf");
+        qc::ThreadPool pool(2);
+        qc::EngineOptions opts;
+        opts.max_ctx = 32;
+        qc::Qwen4ExpEngine baseline(full, pool, opts);
+        opts.dump_expert_trace_path = trace_path;
+        const int32_t tokens[] = {4, 5, 6};
+        {
+            qc::Qwen4ExpEngine traced(full, pool, opts);
+            traced.step(3);
+            baseline.step(3);
+            assert(traced.logits() == baseline.logits());
+            traced.step_batch(tokens, 3, 2);
+            baseline.step_batch(tokens, 3, 2);
+            assert(traced.logits() == baseline.logits());
+        }
+        std::ifstream trace(trace_path);
+        std::string line;
+        assert(std::getline(trace, line) && line == "layer,expert_id,count");
+        for (int l = 0; l < 2; ++l) {
+            for (int e = 0; e < 5; ++e) {
+                assert(std::getline(trace, line) && line == std::to_string(l) + "," + std::to_string(e) + ",4");
+            }
+        }
+        assert(!std::getline(trace, line));
+        std::puts("[test] Qwen4 expert trace CSV: exact counts from single-token decode and grouped prefill");
+
+        opts.dump_expert_trace_path.clear();
+        opts.proactive_moe_slab_path = dir + "/cold.slab";
+        opts.proactive_moe_cache_mib = 1;
+        opts.proactive_moe_skip_thresh = 0.0f;
+        qc::Qwen4ExpEngine proactive(hot, pool, opts);
+        baseline.reset_state();
+        proactive.step(4);
+        baseline.step(4);
+        assert(proactive.logits() == baseline.logits());
+        proactive.step_batch(tokens, 3, 2);
+        baseline.step_batch(tokens, 3, 2);
+        for (size_t i = 0; i < proactive.logits().size(); ++i) {
+            assert(std::fabs(proactive.logits()[i] - baseline.logits()[i]) < 1e-4f);
+        }
+        const auto stats = proactive.proactive_moe_stats();
+        assert(stats.prefetches_issued > 0 && stats.cold_sync_misses > 0 && stats.adaptive_skips == 0);
+
+        opts.proactive_moe_skip_thresh = 0.25f;
+        qc::Qwen4ExpEngine smalltide(hot, pool, opts);
+        smalltide.step(4);
+        assert(smalltide.proactive_moe_stats().adaptive_skips > 0);
+        baseline.reset_state();
+        baseline.step(4);
+        assert(smalltide.logits() != baseline.logits());
+        std::puts("[test] Qwen4 proactive MoE: compact GGUF parity, UFS slab reads, guarded lookahead and SmallTide skip");
+    }
+    for (const char * file : {"full.gguf", "hot.gguf", "cold.slab", "routing.csv"}) {
+        std::remove((dir + "/" + file).c_str());
+    }
+    ::rmdir(tmp);
+}
+
 int main(int argc, char ** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-fixture") == 0) {
         write_synthetic_qwen4exp_gguf(argv[2]);
         return 0;
     }
+    if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-proactive-fixture") == 0) {
+        write_qwen4_proactive_fixture(argv[2]);
+        return 0;
+    }
+    test_qwen4_expert_trace_and_proactive_moe();
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
 
