@@ -1,0 +1,107 @@
+name: Core CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-cpp-node-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build and run the four Host C++20 test suites
+        run: |
+          g++ -std=c++20 -O3 -Wall -Wextra -Iquanta_core quanta_core/test_kernels.cpp -o "$RUNNER_TEMP/test_kernels" -pthread -ldl
+          "$RUNNER_TEMP/test_kernels"
+          g++ -std=c++20 -O3 -Wall -Wextra -Iquanta_core quanta_core/test_phase_sampler.cpp -o "$RUNNER_TEMP/test_phase_sampler"
+          "$RUNNER_TEMP/test_phase_sampler"
+          g++ -std=c++20 -O3 -Wall -Wextra -Iquanta_core quanta_core/test_onchip_kernels.cpp -o "$RUNNER_TEMP/test_onchip_kernels"
+          "$RUNNER_TEMP/test_onchip_kernels"
+          g++ -std=c++20 -O3 -Wall -Wextra -Itools/expert_repack tools/expert_repack/test_proactive_expert_engine.cpp -o "$RUNNER_TEMP/test_proactive_expert_engine" -pthread
+          "$RUNNER_TEMP/test_proactive_expert_engine"
+
+      - name: Compile the Host CLI and C API
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Iquanta_core quanta_core/main.cpp -o "$RUNNER_TEMP/quanta_core" -pthread -ldl
+          g++ -std=c++20 -O2 -Wall -Wextra -Iquanta_core -c quanta_core/quanta_c_api.cpp -o "$RUNNER_TEMP/quanta_c_api.o"
+
+      - run: npm test
+
+      - name: Check Python entry points and reasoning suite
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/python-cache
+        run: |
+          python3 -m py_compile \
+            bin/bench-android-vulkan-k7.py bin/build-inkling-dense-q4.py bin/serve.py \
+            scripts/adb_ab_benchmark.py scripts/bench_ceiling_qwen4.py \
+            scripts/sweep_moe_thresh.py scripts/tarkh_terminal_demo.py \
+            evals/reasoning_suite/eval_reasoning_loops.py
+          python3 evals/reasoning_suite/eval_reasoning_loops.py --dry-run
+
+  arm64-and-android-ndk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Cross-compile the on-chip kernels test for Linux ARM64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-aarch64-linux-gnu
+          aarch64-linux-gnu-g++ -std=c++20 -O3 -Wall -Wextra -march=armv8.2-a+fp16+dotprod \
+            quanta_core/test_onchip_kernels.cpp -o "$RUNNER_TEMP/test_onchip_kernels_aarch64"
+          file "$RUNNER_TEMP/test_onchip_kernels_aarch64"
+
+      - name: Select the Android NDK
+        shell: bash
+        run: |
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is unavailable}}
+          preferred_version=28.2.13676358
+          toolchain=toolchains/llvm/prebuilt/linux-x86_64/bin
+          ndk=
+          for candidate in "$sdk/ndk/$preferred_version" "$sdk"/ndk/28.* "$sdk"/ndk/27.*; do
+            if [[ -x "$candidate/$toolchain/aarch64-linux-android26-clang++" &&
+                  -x "$candidate/$toolchain/aarch64-linux-android31-clang++" &&
+                  -x "$candidate/$toolchain/llvm-strip" ]]; then
+              ndk=$candidate
+              break
+            fi
+          done
+          if [[ -z "$ndk" ]]; then
+            sdkmanager --sdk_root="$sdk" --install "ndk;$preferred_version"
+            ndk="$sdk/ndk/$preferred_version"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "Android NDK: $ndk"
+          "$ndk/$toolchain/aarch64-linux-android26-clang++" --version
+
+      - name: Build and verify the Dual-ISA Android ARM64 engines
+        run: |
+          ./bin/build-quanta-core.sh
+          out=quanta_app/.quanta-engine/jniLibs/arm64-v8a
+          for engine in libquanta_core.so libquanta_core_i8mm.so; do
+            file "$out/$engine"
+            file -b "$out/$engine" | grep -Eq 'ELF 64-bit.*ARM aarch64'
+          done
+
+      - name: Cross-compile the Android Vulkan and AHardwareBuffer probe
+        run: |
+          cxx="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$cxx" -std=c++20 -O2 quanta_core/test_adreno_probe.cpp \
+            -o "$RUNNER_TEMP/test_adreno_probe" -landroid -lvulkan -ldl
+          file "$RUNNER_TEMP/test_adreno_probe"
+
+      - name: Upload the Dual-ISA Android ARM64 engines
+        uses: actions/upload-artifact@v6
+        with:
+          name: quanta-core-android-arm64
+          path: quanta_app/.quanta-engine/jniLibs/arm64-v8a/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

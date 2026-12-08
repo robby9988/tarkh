@@ -1,5 +1,9 @@
 # OnePlus Ace 5 Pro (16 GB · SM8750-AB) — Qwen4-35B-A3B 二阶段深度压榨路线图
 
+> **独立分支复测状态**。[`scripts/bench_ceiling_qwen4.py`](../scripts/bench_ceiling_qwen4.py) 给出理论带宽上限，以下内存预算和阶段指标用于建模和验收。合入上游 `v1.2.0` 与本仓 PR #1–#7 后，吞吐、TTFT、实际内存和热衰减均待真机复测。上游 Galaxy S24 Ultra 历史基线和两档设备的复测命令见 [README](../README.md)。
+>
+> 上游 `v1.2.0` 已合入 Android ADPF 工作线程提示和 RAM Reserve（`--ram-reserve-mib`）。本路线图第 4.2 节记录后续验证与扩展。
+
 > **定位与硬件锚点**：本文面向 **一加 Ace 5 Pro（16 GB RAM, Snapdragon 8 Elite SM8750-AB, LPDDR5X/5T-9600 理论带宽 `76.8 GB/s` / SoC 总线 `84.8 GB/s`, Oryon v2 双丛集 2×Prime 12 MB L2 + 6×Perf 12 MB L2 + 8 MB SLC 无 L3, 9925 mm² VC + 旁路供电, ColorOS 15）**，将主力目标模型从 12 GB 兼容档 `96E-Turbo`（`4.74 GiB`）升级至 **`128E-Turbo`（`5.80 GiB`）全专家常驻**，同时严格保持 12 GB 机型的冷专家按需分页兼容能力。
 
 ---
@@ -21,11 +25,11 @@
 | Full GQA KV (`K8V4`, `ctx=512`) | 4.26 | 0.3% | `8.12 KiB/tok` |
 | **合计 (`B=1` Plain Decode)** | **1473.68** | **100.0%** | **6t(`56 GB/s`) 上限 `38.0 tok/s` · 满频(`76.8 GB/s`) 上限 `52.1 tok/s`** |
 
-**16 GB 内存常驻预算（ColorOS 15 关闭内存拓展后可用 ~10.2–11.0 GiB）**：
+**16 GB 内存常驻预算（ColorOS 15 关闭内存拓展后按可用 ~10.2–11.0 GiB 估算）**
 - `128E-Turbo` 活跃权重（`Q4PACK4R` 只读 `mmap`）：`5.80 GiB`
 - `qwen4-dflash2-q4.pack` 并行草稿模型：`0.21 GiB`
 - `quanta_core` 进程匿名堆 + FP16 状态 + K8V4 KV（32K ctx）：`~0.45 GiB`
-- **新增 16 GB 专属空间**：`0.50 GiB` 热 PLE 统计缓存（`--ple-cache-mib 512`）+ `0.60–1.10 GiB` 热专家 `Q4/Q3` 混合精度升级，总计 `~7.6–8.1 GiB`，仍保留 **`2.5–3.4 GiB` 安全余量**（`VmSwap = 0`, `majflt = 0`）。
+- **新增 16 GB 专属空间**：`0.50 GiB` 热 PLE 统计缓存（`--ple-cache-mib 512`）+ `0.60–1.10 GiB` 热专家 `Q4/Q3` 混合精度升级，总计约 `7.6–8.1 GiB`，预算余量约 `2.5–3.4 GiB`。`VmSwap = 0` 和 `majflt = 0` 为待验收目标。
 
 ---
 
@@ -97,12 +101,10 @@ $$E[U(B)] = E \cdot \left(1 - \left(1 - \frac{K}{E}\right)^{k+1}\right)$$
   - **GPU（Adreno 830 Vulkan）**：通过 `VK_ANDROID_external_memory_android_hardware_buffer` 直接导入为 `VkBuffer`；
   - **NPU（Hexagon v79 FastRPC）**：通过 `AHardwareBuffer_getNativeHandle` 提取底层 `DMA-BUF` 文件描述符，交由 `rpcmem` / `fastrpc_mmap` 零拷贝映射进 DSP 地址空间。
 
-### 4.2 `quanta_app` 接入 Android ADPF（防 ColorOS 15 暗压频）
-- **实测隐患**：ColorOS 15 对非白名单 CLI/后台进程常触发隐性 DDR/LLCC 总线压频与 CPU 升频迟滞（这也是 `scripts/adb_ab_benchmark.py preflight` 重点告警的核心指标）。
-- **ADPF 接入路线（`quanta_app` 客户端 + `quanta_core` JNI 桥接）**：
-  1. 在推理会话启动时通过 **`APerformanceHintManager_createSession`** 注册 6×Perf 计算线程 TID 列表，按每 Token 目标耗时（如 `targetDurationNanos = 25_000_000` 对应 `40 tok/s`）逐 Token 上报 `APerformanceHint_reportActualWorkDuration`；
-  2. 向系统明确声明持续重负载工作集，触发 ColorOS/Qualcomm 调度器主动抬升 **LLCC/DDR devfreq 频点** 并禁用小核迁移；
-  3. 同步监听 **`AThermalManager_registerThermalStatusListener`**：在触发 `THERMAL_STATUS_MODERATE` 前主动平滑收缩 `spec-k` 或线程上限，配合 Ace 5 Pro **9925 mm² VC + 旁路供电** 实现 10 轮以上零热衰减（`decay < 3%`）。
+### 4.2 Android ADPF 已有实现与后续验证
+
+- 上游 `v1.2.0` 的 `quanta_core/pool.hpp` 已通过 `APerformanceHint_createSession` 注册计算线程并上报实际耗时。先按同一负载复测 CLI 与 App 的 DDR/LLCC 频点和 CPU 调度，使用 `scripts/adb_ab_benchmark.py preflight` 记录设备环境。
+- 后续可评估 `AThermalManager_registerThermalStatusListener` 与动态 `spec-k` 或线程上限，目标是 Ace 5 Pro 在 10 轮连续负载中的热衰减低于 `3%`。
 
 ---
 
@@ -134,7 +136,7 @@ $$E[U(B)] = E \cdot \left(1 - \left(1 - \frac{K}{E}\right)^{k+1}\right)$$
 
 | 阶段 | 核心交付 | 验收门禁命令 | 达标判据 |
 |---|---|---|---|
-| **M0（已完成）** | 理论上限账本 + ADB A/B/A 门禁 + `--moe-thresh` 扫描 | `scripts/bench_ceiling_qwen4.py` / `scripts/adb_ab_benchmark.py` / `scripts/sweep_moe_thresh.py` | 跑前无 ZRAM/DDR 暗压频，A/B/A `drift <= 5%` |
+| **M0（工具已合入，真机待复测）** | 理论上限账本 + ADB A/B/A 门禁 + `--moe-thresh` 扫描 | `scripts/bench_ceiling_qwen4.py` / `scripts/adb_ab_benchmark.py` / `scripts/sweep_moe_thresh.py` | 跑前无 ZRAM/DDR 暗压频，A/B/A `drift <= 5%` |
 | **M1（CPU/内存榨干）** | 6×Perf + 2×Prime 分工、无锁屏障、512M 热 PLE、自适应 `spec-k` | `adb_ab_benchmark.py ab --samples 6 --thermal-stress 10` | `128E` 达成 6t 理论上限 `>= 72%`，10 轮热衰减 `< 3%`，三域 `T=0` 100% 一致 |
-| **M2（带宽与系统级）** | DeltaNet 单遍原地融合 + 非对称压缩评估 + `quanta_app` ADPF | `adb_ab_benchmark.py quality` + `ab` | `B=1` 带宽再降 `10–15%`，ColorOS 15 下 DDR/LLCC 稳定满频 |
+| **M2（带宽与系统级）** | DeltaNet 单遍原地融合接线、非对称压缩评估及现有 ADPF 真机验证 | `adb_ab_benchmark.py quality` + `ab` | `B=1` 带宽再降 `10–15%`，ColorOS 15 下 DDR/LLCC 稳定满频 |
 | **M3（异构与满血品质）** | `DMA-BUF` 零拷贝 + Hexagon v79 滑窗 Prefill + EStream + `128E` 热专家 Q3/Q4 | 全量 A/B/A + 12 GB 兼容回归 | `pp256 >= 250 tok/s`，16 GB 盲测 PPL 明显改善，12 GB 零 OOM |

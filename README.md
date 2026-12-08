@@ -5,31 +5,98 @@
 <h1 align="center">Tarkh — Private On-Device Mobile AI &amp; USB-C Compute Engine</h1>
 
 <p align="center">
-  <a href="https://github.com/RubenTorney/tarkh/releases/latest"><img src="https://img.shields.io/badge/Android%20APK-v1.2.0%20Dual--ISA%20ARM64-2D6A4F?style=for-the-badge&logo=android&logoColor=white" alt="Download Tarkh v1.2.0 Android APK"/></a>
+  <a href="https://github.com/robby9988/tarkh/releases"><img src="https://img.shields.io/badge/Android%20APK-Pending%20Device%20Validation-2D6A4F?style=for-the-badge&logo=android&logoColor=white" alt="Tarkh releases (independent Android APK pending device validation)"/></a>
   <a href="https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF"><img src="https://img.shields.io/badge/HF-Qwen4--35B--A3B-111111?style=for-the-badge" alt="Qwen4-35B-A3B Mobile Models"/></a>
   <a href="https://huggingface.co/RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-GGUF"><img src="https://img.shields.io/badge/HF-MiniCPM5--15B%20(0%25%20Pruned)-111111?style=for-the-badge" alt="MiniCPM5-15B Mobile Models"/></a>
   <a href="https://huggingface.co/RTorney/Inkling-2-Mini-Tarkh-Mobile"><img src="https://img.shields.io/badge/HF-Inkling--2--Mini-111111?style=for-the-badge" alt="Inkling-2-Mini Mobile Models"/></a>
   <a href="docs/APP-GUIDE.md"><img src="https://img.shields.io/badge/App%20Guide-Install%20%26%20Setup-52525B?style=for-the-badge" alt="Tarkh App Guide"/></a>
 </p>
 
-**Tarkh `v1.2.0`** is a self-contained mobile LLM runtime (`quanta_core/`, `2.2 MiB` zero-dependency C++20 Dual-ISA ARM64 engine) and monochrome offline-first Android workspace app (`quanta_app/`) supporting **three native mobile MoE architectures** directly on 8–16 GB smartphones — with **zero cloud calls, zero API keys, and zero swap**:
+## Independent Maintenance & Benchmark Status
+
+`robby9988/tarkh` is independently developed and maintained from the [`RubenTorney/tarkh` v1.2.0 release](https://github.com/RubenTorney/tarkh/releases/tag/v1.2.0). Thanks to Ruben Torney for the original Tarkh engine, app, benchmark materials, and model weights. The model downloads below remain hosted by RTorney on Hugging Face.
+
+Tarkh pairs a C++20 on-device LLM runtime (`quanta_core/`) with an offline-first Android app (`quanta_app/`) for Qwen4-35B-A3B, MiniCPM5-15B-A2.5B, and Inkling-2-Mini. `main` is the stable branch and `dev` is the integration branch. Short-lived topic branches such as `feat/*` merge into `dev` through pull requests. Verified milestones advance `main`.
+
+**Independent device benchmarks are pending.** The Galaxy S24 Ultra figures and recordings on this page are the upstream `v1.2.0` historical baseline. The [SM8750 bandwidth model](scripts/bench_ceiling_qwen4.py) estimates theoretical ceilings separately. The independent APK will be published to [this repository's releases](https://github.com/robby9988/tarkh/releases) after device validation. The Dual-ISA Android engine is available via [Core CI artifacts](https://github.com/robby9988/tarkh/actions/workflows/ci-core.yml) or a source build.
+
+## Independent Branch Optimizations & Module Status
+
+| PR | Module | Status |
+|---|---|---|
+| [#1](https://github.com/robby9988/tarkh/pull/1) | SM8750 bandwidth model, ADB A/B/A harness, and MoE threshold sweep | Standalone evaluation tools for the 16 GB and 12 GB device tiers. |
+| [#2](https://github.com/robby9988/tarkh/pull/2) | DFlash2 ONNX export and QAIRT/Hexagon v79 toolchain | Standalone tooling. QNN runtime integration and device validation are pending. |
+| [#3](https://github.com/robby9988/tarkh/pull/3) | Adreno AHB/Vulkan streaming buffers, async fences, and capability probe | Standalone probe has a compile check. Qwen4 prefill scheduling is pending on a dedicated branch. |
+| [#4](https://github.com/robby9988/tarkh/pull/4) | ARM64 CPU and DFlash2 tuning, prefix slots, PLE cache, THP, and FP16 routing | Integrated into the runtime. THP and FP16 routing are opt-in. |
+| [#5](https://github.com/robby9988/tarkh/pull/5) | Phase-aware sampler, adaptive speculative depth, and loop control | Standalone tests pass. CLI and HTTP wiring is pending on a dedicated branch. |
+| [#6](https://github.com/robby9988/tarkh/pull/6) | DeltaNet L2 kernel, NVFP4 KV cache, and QSA indexer | Standalone tests pass. DeltaNet L2 and NVFP4 wiring is pending on a dedicated branch. |
+| [#7](https://github.com/robby9988/tarkh/pull/7) | 256E expert prefetch, SmallTide, and reasoning evaluation | Prefetch prototype has passing standalone tests. Qwen4 runtime wiring is pending on a dedicated branch. |
+
+## Independent Branch On-Device Benchmarks (Re-benchmark Pending / 待真机重新实测)
+
+The merged optimizations and SM8750 / 16 GB work require fresh measurements of throughput, time to first token (TTFT), memory, and thermal decay. Record the engine commit, model file, run flags, OS build, and thermal conditions for each result.
+
+| Device tier | Qwen4 model | Prefill / decode throughput | TTFT | Peak memory / swap | Thermal decay |
+|---|---|---|---|---|---|
+| OnePlus Ace 5 Pro, 16 GB, SM8750 (primary) | `128E-Turbo` | Pending re-benchmark | Pending re-benchmark | Pending re-benchmark | Pending re-benchmark |
+| Galaxy S24 Ultra, 12 GB (compatibility) | `96E-Turbo` | Pending re-benchmark | Pending re-benchmark | Pending re-benchmark | Pending re-benchmark |
+
+On the host, select the connected phone and set `DEVICE_CORE` and `DEVICE_GGUF` to the device paths for the freshly built engine and matching model. For the 12 GB run, use `MODEL_VARIANT=96e` and a candidate configuration within its memory budget. Keep the model, prompt, and build fixed across the A/B/A samples.
+
+```bash
+# Example settings for the 16 GB tier
+ADB_SERIAL=your-device-serial
+DEVICE_CORE=/data/local/tmp/quanta_core
+DEVICE_GGUF=/data/local/tmp/Qwen4-35B-A3B-128E-Turbo.gguf
+MODEL_VARIANT=128e
+CANDIDATE_ARGS='--no-pack-dense --ple-cache-mib 512'
+
+# Device throughput, memory, and thermal telemetry
+python3 scripts/adb_ab_benchmark.py --serial "$ADB_SERIAL" preflight
+python3 scripts/adb_ab_benchmark.py --serial "$ADB_SERIAL" ab \
+  --binary "$DEVICE_CORE" --model "$DEVICE_GGUF" --candidate-args="$CANDIDATE_ARGS" \
+  --samples 6 --thermal-stress 10 --ledger "${MODEL_VARIANT}-device.jsonl"
+python3 scripts/adb_ab_benchmark.py --serial "$ADB_SERIAL" quality \
+  --binary "$DEVICE_CORE" --model "$DEVICE_GGUF" --candidate-args="$CANDIDATE_ARGS"
+
+# Theoretical bandwidth ceiling (host-side model)
+python3 scripts/bench_ceiling_qwen4.py --model "$MODEL_VARIANT" --ctx 512
+```
+
+After the A/B/A run, start the same build and model in server mode on the phone. For TTFT, record **First token** in the app's streaming response stats with a fixed prompt and fresh context.
+
+```bash
+# Keep this running in a separate terminal with the same settings as above
+adb -s "$ADB_SERIAL" shell "'$DEVICE_CORE' --server --host 127.0.0.1 --port 8080 --model '$DEVICE_GGUF' --threads 6 $CANDIDATE_ARGS"
+
+# From the host, forward the phone's loopback port and run the reasoning suite
+adb -s "$ADB_SERIAL" forward tcp:8080 tcp:8080
+python3 evals/reasoning_suite/eval_reasoning_loops.py --openai-url http://127.0.0.1:8080/v1 \
+  --run-name "${MODEL_VARIANT}-device" --output-json "${MODEL_VARIANT}-reasoning.json"
+```
+
+## Upstream v1.2.0 Historical Baseline Reference (Galaxy S24 Ultra — Pre-Fork Baseline; Re-measurement Required)
+
+The speed, quality, memory, and `1.0×` recordings below come from the [original `v1.2.0` release](https://github.com/RubenTorney/tarkh/releases/tag/v1.2.0). The mobile measurements refer to the 12 GB Galaxy S24 Ultra where indicated. RTX 3090 values are upstream desktop comparisons.
+
+### Three native mobile engines
 
 1. **`Qwen4-35B-A3B`** — 35B Hybrid MoE + Gated DeltaNet + Vision + Flash PLE (**`58.0 tok/s`** prefill, **`28.8 tok/s`** live HTTP + DFlash2, **`30.7 tok/s`** Zero-RAM Suffix Wide-32, **`0.06 s`** cold boot).
-2. **`MiniCPM5-15B-A2.5B`** *(New in `v1.2.0`)* — 15B Sparse MoE (**0% pruned, `160E`**) in `5.10 GiB` (**`27.5–29.5 tok/s`** pure `B=1`, **`23.9 tok/s` at `32K`**, highest 12 GB coding & C++ debugging quality).
+2. **`MiniCPM5-15B-A2.5B`** *(Introduced in `v1.2.0`)* — 15B Sparse MoE (**0% pruned, `160E`**) in `5.10 GiB` (**`27.5–29.5 tok/s`** pure `B=1`, **`23.9 tok/s` at `32K`**, highest 12 GB coding & C++ debugging quality in the upstream evaluation).
 3. **`Inkling-2-Mini`** — Ultra-compact `3.17–3.27 GiB` looped MoE with **RAM-resident `Q4_0` KV up to `128K` context (`0 MiB` disk spill)** (**`28.5 tok/s`** `B=1`, **`37.1 tok/s`** Adreno hybrid prefill, **`19.3 tok/s` at `128K`** with `5.18 GiB` RAM still free).
 
 <p align="center">
-  <img src="reports/tarkh_v12_three_engines_speed.svg" width="100%" alt="Tarkh v1.2.0 Three Native Mobile Engines — Galaxy S24 Ultra Speed & Memory" />
+  <img src="reports/tarkh_v12_three_engines_speed.svg" width="100%" alt="Upstream v1.2.0 historical speed and memory on the Galaxy S24 Ultra" />
 </p>
 
 ---
 
-## What’s New in `v1.2.0`
+### Release highlights from upstream `v1.2.0`
 
 - **Three Complete Native Engines (`Qwen4-35B-A3B` · `MiniCPM5-15B-A2.5B` · `Inkling-2-Mini`)**: Dedicated ARM64 NEON SDOT / `i8mm SMMLA` + T-MAC `Q2_0_SYM` kernels with zero external runtime dependencies.
 - **Dual-ISA Android ARM64 APK**: Bundles both portable `libquanta_core.so` (`armv8.2-a+dotprod+fp16`) and flagship `libquanta_core_i8mm.so` (`armv8.6-a+i8mm`) with automatic `/proc/cpuinfo` dispatch at launch.
-- **ADPF 6-Thread PowerHAL Boost**: Reliably registers all 6 performance-core workers (`target=10 ms`) to prevent mid-generation Android scheduler downclocking.
-- **RAM Reservation Slider (`--ram-reserve-mib`)**: Pins dense core + hot experts into protected `RssAnon` memory with a 72% ZRAM-safe auto-cap, eliminating Android `kswapd` eviction stalls.
+- **ADPF 6-Thread PowerHAL Hints**. Registers performance-core workers and reports work duration with a `10 ms` target.
+- **RAM Reservation Slider (`--ram-reserve-mib`)**. Reserves anonymous RAM for the dense core and hot experts to reduce page eviction.
 - **1-Tap Vision (`mmproj`) Toggle & Pictogram**: Automatically detects imported `mmproj-*.gguf` projectors and lets you toggle image input on demand directly in the chat bar.
 - **Exact BPE Code Pre-Tokenizer (`19/19` C++ Tests)**: Full `llama-vocab.cpp` parity for `qwen4`, `minicpm5`, and `inkling2` (`size_t`, `std::vector<int>&`, indentation, single-digit splits, `ignore_merges`).
 - **Monochrome Swiss Design System & Icon**: Clean obsidian/paper light & dark themes, pure monochrome icon, and unified visual hierarchy across app and documentation.
@@ -37,25 +104,27 @@
 
 ---
 
-## Live Quality & Speed Matrix (Samsung Galaxy S24 Ultra, 12 GB RAM)
+### Historical Quality & Speed Matrix (Galaxy S24 Ultra, 12 GB RAM)
 
-Beyond blind perplexity/KLD, every mobile model is evaluated on **real live answers generated on-device** across 5 prompts (*French Tech*, *Python Binary Search*, *French Train Math*, *1789 History*, *C++ `size_t` Underflow Debug*):
+Beyond blind perplexity and KLD, the upstream evaluation collected on-device answers for five prompts (*French Tech*, *Python Binary Search*, *French Train Math*, *1789 History*, *C++ `size_t` Underflow Debug*).
 
 <p align="center">
-  <img src="reports/tarkh_v12_quality_vs_speed.svg" width="100%" alt="Tarkh v1.2.0 Real Quality Evaluation vs Mobile Speed" />
+  <img src="reports/tarkh_v12_quality_vs_speed.svg" width="100%" alt="Upstream v1.2.0 historical quality evaluation versus mobile speed" />
 </p>
 
-> **Honest Quality Finding — Pruning vs Coding Logic:** On a 12 GB phone (`~5.8–6.2 GiB` sustained zero-ZRAM ceiling), **0%-pruned models** (`MiniCPM5-15B 160E`, `Inkling Prism-Max 128E`, and `Qwen4 256E`) preserve strict C++/Python reasoning dramatically better than heavily pruned (`56–62.5%`) mobile variants — even when blind PPL looks close. Pick **0% pruned** when coding/debugging accuracy comes first, and **96E / 48E** when peak throughput or `128K` RAM headroom comes first.
+> In the upstream evaluation, **0%-pruned models** (`MiniCPM5-15B 160E`, `Inkling Prism-Max 128E`, and `Qwen4 256E`) preserved C++ and Python reasoning better than heavily pruned (`56–62.5%`) variants, even when blind PPL was close. The `96E` and `48E` variants traded quality for throughput and long-context memory headroom.
 
 ---
 
-## Model Lineup (100% Aligned with Hugging Face)
+### Model downloads & historical performance
+
+Download the original weights from RTorney on Hugging Face. The device recommendations, quality scores, and performance figures alongside the links are the upstream `v1.2.0` reference.
 
 <p align="center">
-  <img src="reports/tarkh_v12_model_picker_card.svg" width="100%" alt="Which Tarkh v1.2.0 Model Fits Your Device?" />
+  <img src="reports/tarkh_v12_model_picker_card.svg" width="100%" alt="Upstream v1.2.0 historical model recommendations by device" />
 </p>
 
-### 1. `Qwen4-35B-A3B` — [`RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF)
+#### 1. `Qwen4-35B-A3B` — [`RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF)
 
 35B Hybrid MoE + Gated DeltaNet + Flash-Streamed PLE (`0 MiB` RAM for the 160M-row n-gram table) + Optional Vision & Speculative Drafters:
 
@@ -69,11 +138,11 @@ Beyond blind perplexity/KLD, every mobile model is evaluated on **real live answ
 | [**`mmproj-Qwen4-35B-A3B-Q8_0.gguf`**](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf) / [**`BF16`**](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-BF16.gguf) | `586` / `861 MiB` | — | Vision | 1-tap Vision toggle in Tarkh App | Full Vision | On-device image understanding |
 | [**`mtp-Qwen4-35B-A3B-Q4_0.gguf`**](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF/resolve/main/mtp-Qwen4-35B-A3B-Q4_0.gguf) / [**`Q8_0`**](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF/resolve/main/mtp-Qwen4-35B-A3B-Q8_0.gguf) | `1.12` / `1.87 GiB` | — | 100% lossless | Optional `--draft-model` | **`168.0 tok/s`** | Native MTP speculative drafter (`llama.cpp` / Tarkh) |
 
-> **Wave 13 Staged Preview (Pending Public HF Upload):** `96E-BF16-BalREAP-Q4Core-SymQ2-PerBlockPV` (`4.72 GiB` active, `EN PPL 12.29`, `ML-6Lang 15.31`, `18.8–20.9 tok/s` S24 Ultra, flat `15.0 tok/s` to `64K`) and **0%-pruned `256E-Unpruned-IQ4XS-Q4Core-SymQ2-PerBlockPV`** (finishing PerBlockPV training for 12–16 GB zero-pruning mobile inference).
+> **Upstream Wave 13 preview as documented in `v1.2.0`:** `96E-BF16-BalREAP-Q4Core-SymQ2-PerBlockPV` (`4.72 GiB` active, `EN PPL 12.29`, `ML-6Lang 15.31`, `18.8–20.9 tok/s` S24 Ultra, flat `15.0 tok/s` to `64K`) and a planned **0%-pruned `256E-Unpruned-IQ4XS-Q4Core-SymQ2-PerBlockPV`** for 12–16 GB devices.
 
 ---
 
-### 2. `Inkling-2-Mini` — [`RTorney/Inkling-2-Mini-Tarkh-Mobile`](https://huggingface.co/RTorney/Inkling-2-Mini-Tarkh-Mobile)
+#### 2. `Inkling-2-Mini` — [`RTorney/Inkling-2-Mini-Tarkh-Mobile`](https://huggingface.co/RTorney/Inkling-2-Mini-Tarkh-Mobile)
 
 Compact looped MoE with **RAM-resident `Q4_0` KV up to `128K` context (`0 MiB` disk spill)** and `27.3 MiB` paired EAGLE-3 + Hot-16k draft heads:
 
@@ -85,7 +154,7 @@ Compact looped MoE with **RAM-resident `Q4_0` KV up to `128K` context (`0 MiB` d
 
 ---
 
-### 3. `MiniCPM5-15B-A2.5B` — [`RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-GGUF) *(New in `v1.2.0`)*
+#### 3. `MiniCPM5-15B-A2.5B` — [`RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-GGUF) *(Introduced in `v1.2.0`)*
 
 Built natively into `quanta_core/minicpm5.hpp` (4-row NEON SDOT / `i8mm` `Q4_K`/`Q5_K`/`Q6_K` dense core + zero-padding Hybrid-4L slab + T-MAC `Q2_0_SYM` experts + Hot-32K `lm_head`):
 
@@ -95,10 +164,10 @@ Built natively into `quanta_core/minicpm5.hpp` (4-row NEON SDOT / `i8mm` `Q4_K`/
 
 ---
 
-## Context Scaling (`4K → 128K` on Galaxy S24 Ultra)
+### Historical Context Scaling (`4K → 128K`, Galaxy S24 Ultra)
 
 <p align="center">
-  <img src="reports/tarkh_v12_context_scaling.svg" width="100%" alt="Tarkh v1.2.0 Context Scaling 4K to 128K on Samsung Galaxy S24 Ultra" />
+  <img src="reports/tarkh_v12_context_scaling.svg" width="100%" alt="Upstream v1.2.0 historical context scaling from 4K to 128K on the Galaxy S24 Ultra" />
 </p>
 
 | Engine & Model | Active RAM | `4K` Decode | `16K` Decode | `32K` Decode | `64K` Decode | `128K` Decode | Prefill (`pp256`) | KV Spill / RAM Free |
@@ -111,28 +180,34 @@ Built natively into `quanta_core/minicpm5.hpp` (4-row NEON SDOT / `i8mm` `Q4_K`/
 
 ---
 
-## Live `1.0×` Real-Time Captures (Unedited, Galaxy S24 Ultra)
+### Historical `1.0×` Real-Time Captures (Unedited, Galaxy S24 Ultra)
 
 <table>
   <tr>
     <td align="center" width="68%">
       <a href="docs/screenshots/qwen4-opencode-live-1x.mp4"><img src="docs/screenshots/qwen4-opencode-live-preview.png" width="100%" alt="Qwen4-35B-A3B Live in OpenCode over USB-C (1.0x real time)" /></a><br/>
-      <sub><b>OpenCode over USB-C (1.0× Real Time)</b> — <code>18.3 tok/s</code> avg (<code>35.7 tok/s</code> DFlash2 bursts, <code>0.16 s</code> boot, <code>0</code> swap) · <a href="docs/screenshots/qwen4-opencode-live-1x.mp4">Watch MP4</a></sub>
+      <sub><b>Upstream v1.2.0 · OpenCode over USB-C (1.0×)</b> — <code>18.3 tok/s</code> avg (<code>35.7 tok/s</code> DFlash2 bursts, <code>0.16 s</code> boot, <code>0</code> swap) · <a href="docs/screenshots/qwen4-opencode-live-1x.mp4">Watch MP4</a></sub>
     </td>
     <td align="center" width="32%">
       <a href="docs/screenshots/qwen4-light-app-live-1x.mp4"><img src="docs/screenshots/07-qwen4-light-mode.png" width="100%" alt="Tarkh Light Mode Live (1.0x real time)" /></a><br/>
-      <sub><b>Tarkh Light Mode (1.0× Real Time)</b> — <code>20.9 tok/s</code> live, <code>1.1 s</code> prefill, <code>0</code> swap · <a href="docs/screenshots/qwen4-light-app-live-1x.mp4">Watch MP4</a></sub>
+      <sub><b>Upstream v1.2.0 · Tarkh Light Mode (1.0×)</b> — <code>20.9 tok/s</code> live, <code>1.1 s</code> prefill, <code>0</code> swap · <a href="docs/screenshots/qwen4-light-app-live-1x.mp4">Watch MP4</a></sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## Install & Run in 60 Seconds
+### Upstream `v1.2.0` evaluation protocol
 
-1. **Install the Android APK**: Download `tarkh-v1.2.0-android-arm64.apk` from [GitHub Releases](https://github.com/RubenTorney/tarkh/releases/latest) (Dual-ISA `i8mm` + baseline ARM64 auto-dispatch).
-2. **Import a Model**: Download any `.gguf` (+ optional `.pack` / `eagle3*.bin` / `mmproj-*.gguf`) from Hugging Face and import directly in **Tarkh → Models**.
-3. **Auto-Calibrate & Chat**: Tap **Auto-Calibrate**, adjust the **RAM Reservation** slider if desired, and chat **100% offline** — or tap **USB Server** to drive **OpenCode / VS Code / Claude Code** over USB-C.
+1. **Blind perplexity and KL divergence** compared fixed multilingual and English corpora against the BF16/NVFP4 teacher weights. The evaluation used `llama-perplexity --kl-divergence` for Inkling-2-Mini and PyTorch/C++ parity checks for Qwen4-35B-A3B.
+2. **Live answer evaluation** used `/v1/chat/completions` streaming on a Galaxy S24 Ultra (`11,084 MiB` physical RAM) across the five prompts listed above.
+3. **Swap telemetry** recorded `/proc/meminfo`, `majflt`, `VmRSS`, and `VmSwap` after `am kill-all` and during the runs, including with larger models such as `Prism-Max-K6` (`7.26 GiB`).
+
+## Install & Run
+
+1. **Install the Android APK.** The independent APK will appear under [robby9988/tarkh Releases](https://github.com/robby9988/tarkh/releases) after device validation. For now, build the APK from source below or download just the Dual-ISA engine from [Core CI artifacts](https://github.com/robby9988/tarkh/actions/workflows/ci-core.yml). For comparison, the original `tarkh-v1.2.0-android-arm64.apk` is available from the [upstream `v1.2.0` release](https://github.com/RubenTorney/tarkh/releases/tag/v1.2.0).
+2. **Import a model.** Download a compatible `.gguf` and any optional `.pack`, `eagle3*.bin`, or `mmproj-*.gguf` files and import them in **Tarkh → Models**.
+3. **Calibrate and chat.** Tap **Auto-Calibrate**, adjust **RAM Reservation** as needed, and chat offline. Tap **USB Server** to connect tools such as OpenCode or VS Code over USB-C.
 
 - **Full App User & Troubleshooting Guide**: [docs/APP-GUIDE.md](docs/APP-GUIDE.md)
 - **USB-C Compute Server (VS Code / OpenCode / Claude Code)**: [docs/USB-COMPUTE-SERVER.md](docs/USB-COMPUTE-SERVER.md)
@@ -141,26 +216,36 @@ Built natively into `quanta_core/minicpm5.hpp` (4-row NEON SDOT / `i8mm` `Q4_K`/
 
 ---
 
-## Transparent & Reproducible Evaluation Protocol
-
-1. **Blind Perplexity & KL-Divergence**: Evaluated on fixed blind multilingual & English corpora against the official BF16/NVFP4 teacher weights (`llama-perplexity --kl-divergence` for Inkling-2-Mini, exact PyTorch/C++ bit-exact parity for Qwen4-35B-A3B).
-2. **Live 5-Prompt Real Answer Evaluation**: Every candidate mobile build is tested via live `/v1/chat/completions` streaming on stock Android (`Samsung Galaxy S24 Ultra`, `11,084 MiB` physical RAM) across French technical explanation, Python binary search, French algebra word problem, 1789 history, and C++ `size_t` unsigned-underflow debugging.
-3. **Zero-Swap Telemetry**: Before every run, `am kill-all` is executed, `/proc/meminfo` is logged, and real `majflt` / `VmRSS` / `VmSwap` values are reported transparently — including models like `Prism-Max-K6` (`7.26 GiB`) that exceed the `~6.0 GiB` 12 GB Android cliff.
-
----
-
 ## Building from Source & Testing
 
+Clone `https://github.com/robby9988/tarkh.git` and run these commands from the repository root. [Core CI](.github/workflows/ci-core.yml) also cross-compiles the on-chip test for Linux ARM64 and the Vulkan/AHardwareBuffer probe for Android.
+
 ```bash
-# 1. Build Dual-ISA ARM64 Android engines (libquanta_core.so + libquanta_core_i8mm.so, NDK 28)
+# Host C++20 test suites
+out=$(mktemp -d)
+g++ -std=c++20 -O3 -Wall -Wextra -Iquanta_core quanta_core/test_kernels.cpp -o "$out/test_kernels" -pthread -ldl && "$out/test_kernels"
+g++ -std=c++20 -O3 -Wall -Wextra -Iquanta_core quanta_core/test_phase_sampler.cpp -o "$out/test_phase_sampler" && "$out/test_phase_sampler"
+g++ -std=c++20 -O3 -Wall -Wextra -Iquanta_core quanta_core/test_onchip_kernels.cpp -o "$out/test_onchip_kernels" && "$out/test_onchip_kernels"
+g++ -std=c++20 -O3 -Wall -Wextra -Itools/expert_repack tools/expert_repack/test_proactive_expert_engine.cpp -o "$out/test_proactive_expert_engine" -pthread && "$out/test_proactive_expert_engine"
+
+# Host CLI and C API
+g++ -std=c++20 -O2 -Wall -Wextra -Iquanta_core quanta_core/main.cpp -o "$out/quanta_core" -pthread -ldl
+g++ -std=c++20 -O2 -Wall -Wextra -Iquanta_core -c quanta_core/quanta_c_api.cpp -o "$out/quanta_c_api.o"
+
+# Node tests and Python entry points
+npm test
+PYTHONPYCACHEPREFIX="$out/python-cache" python3 -m py_compile \
+  bin/bench-android-vulkan-k7.py bin/build-inkling-dense-q4.py bin/serve.py \
+  scripts/adb_ab_benchmark.py scripts/bench_ceiling_qwen4.py \
+  scripts/sweep_moe_thresh.py scripts/tarkh_terminal_demo.py \
+  evals/reasoning_suite/eval_reasoning_loops.py
+python3 evals/reasoning_suite/eval_reasoning_loops.py --dry-run
+```
+
+```bash
+# Dual-ISA ARM64 Android engines (NDK 28)
 ./bin/build-quanta-core.sh
 
-# 2. Run host C++20 unit tests (19/19 kernels + BPE code tokenizer parity)
-g++ -std=c++20 -O3 -Iquanta_core quanta_core/test_kernels.cpp -o /tmp/test_kernels -lpthread -ldl && /tmp/test_kernels
-
-# 3. Verify Apple Silicon C-ABI compilation
-g++ -std=c++20 -fsyntax-only -Iquanta_core quanta_core/quanta_c_api.cpp
-
-# 4. Run Flutter static analysis, widget tests (32/32), and release ARM64 APK build
-cd quanta_app && flutter analyze && flutter test && flutter build apk --release --target-platform android-arm64
+# Flutter static analysis, widget tests, and local release-mode APK
+(cd quanta_app && flutter analyze && flutter test && flutter build apk --release --target-platform android-arm64)
 ```
