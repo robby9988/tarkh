@@ -2,18 +2,16 @@ name: Apple Silicon & iOS Build (macos-15)
 
 on:
   push:
-    branches:
-      - main
-      - exp/wave10-qwen4-apple
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   quanta-core-apple:
     name: Native Apple Silicon Engine & XCFramework
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -46,8 +44,10 @@ jobs:
 
   flutter-apple-apps:
     name: Flutter iOS (.ipa) + macOS (.app) + iPhone Simulator
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     needs: quanta-core-apple
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -74,7 +74,7 @@ jobs:
       - name: Scaffold iOS & macOS platforms and install Tarkh entitlements
         working-directory: quanta_app
         run: |
-          flutter create --platforms=ios,macos --org com.rubentorney --project-name quanta_app .
+          flutter create --platforms=ios,macos --org dev.quanta --project-name quanta_app .
           cp apple/ios/Runner.entitlements ios/Runner/Runner.entitlements
           cp apple/macos/DebugProfile.entitlements macos/Runner/DebugProfile.entitlements
           cp apple/macos/Release.entitlements macos/Runner/Release.entitlements
