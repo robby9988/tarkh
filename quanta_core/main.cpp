@@ -15,16 +15,76 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/resource.h>
 #include <vector>
+#if defined(__linux__)
+#include <charconv>
+#include <sched.h>
+#endif
 
 static long read_majflt() {
     struct rusage ru {};
     getrusage(RUSAGE_SELF, &ru);
     return ru.ru_majflt;
 }
+
+#if defined(__linux__)
+static std::vector<int> parse_cpu_mask_arg(const std::string & arg) {
+    std::vector<int> cpus;
+    if (arg.find(',') != std::string::npos) {
+        std::istringstream in(arg);
+        std::string item;
+        while (std::getline(in, item, ',')) {
+            int cpu = 0;
+            const auto [end, ec] = std::from_chars(item.data(), item.data() + item.size(), cpu);
+            if (ec != std::errc{} || end != item.data() + item.size() || cpu < 0 || cpu >= CPU_SETSIZE) return {};
+            if (std::find(cpus.begin(), cpus.end(), cpu) == cpus.end()) cpus.push_back(cpu);
+        }
+        return cpus;
+    }
+
+    std::string_view hex = arg;
+    if (hex.starts_with("0x") || hex.starts_with("0X")) hex.remove_prefix(2);
+    if (hex.empty() || hex.size() > CPU_SETSIZE / 4) return {};
+    for (size_t i = 0; i < hex.size(); ++i) {
+        const char * digit = hex.data() + hex.size() - 1 - i;
+        unsigned value = 0;
+        if (std::from_chars(digit, digit + 1, value, 16).ec != std::errc{}) return {};
+        for (unsigned bit = 0; bit < 4; ++bit) {
+            if (value & (1u << bit)) cpus.push_back(static_cast<int>(4 * i + bit));
+        }
+    }
+    return cpus;
+}
+
+static std::vector<int> resolve_cpu_cluster(const std::string & cluster, const cpu_set_t & allowed) {
+    std::vector<int> cpus;
+    long peak = 0;
+    std::vector<long> freqs;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        cpus.push_back(cpu);
+        if (cluster != "all") {
+            std::ifstream info("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq");
+            long freq = 0;
+            info >> freq;
+            freqs.push_back(freq);
+            peak = std::max(peak, freq);
+        }
+    }
+    if (cluster == "all") return cpus;
+    // On SM8750 the performance cluster excludes the fastest (Prime) frequency tier.
+    std::vector<int> perf;
+    for (size_t i = 0; i < cpus.size(); ++i) {
+        if (freqs[i] > 0 && freqs[i] < peak) perf.push_back(cpus[i]);
+    }
+    return perf.empty() ? cpus : perf;
+}
+#endif
 
 int main(int argc, char ** argv) {
     std::string model_path;
@@ -64,6 +124,10 @@ int main(int argc, char ** argv) {
 #else
     int df2_vocab = 131072;
 #endif
+    int spec_suffix_bypass_len = 3;
+    bool madv_hugepage = false;
+    bool router_fp16 = false;
+    std::string cpu_mask_arg, cpu_cluster_arg;
     bool test_batch_parity = false;
     bool test_tree_parity = false;
     bool spec_tree = false;
@@ -106,7 +170,13 @@ int main(int argc, char ** argv) {
         else if (a == "--kv-ram-hot" && i + 1 < argc) opts.kv_ram_hot_tokens = std::atoi(argv[++i]);
         else if (a == "--kv-cold-q4") opts.kv_cold_q4 = true;
         else if (a == "--kv-k8v4") opts.kv_k8v4 = true;
-        else if (a == "--ple-cache-mib" && i + 1 < argc) opts.ple_cache_mib = std::atoi(argv[++i]);
+        else if ((a == "--ple-cache-mib" || a == "--ple-cache-mb") && i + 1 < argc) opts.ple_cache_mib = std::atoi(argv[++i]);
+        else if (a == "--madv-hugepage") madv_hugepage = true;
+        else if (a == "--router-fp16") router_fp16 = true;
+        else if (a == "--stream-prefetch" || a == "--streaming-prefetch") qc::set_streaming_weight_prefetch(true);
+        else if (a == "--no-stream-prefetch" || a == "--no-streaming-prefetch") qc::set_streaming_weight_prefetch(false);
+        else if (a == "--cpu-mask" && i + 1 < argc) cpu_mask_arg = argv[++i];
+        else if (a == "--cpu-cluster" && i + 1 < argc) cpu_cluster_arg = argv[++i];
         else if (a == "--embd-cache-mib" && i + 1 < argc) opts.embd_cache_mib = std::atoi(argv[++i]);
         else if (a == "--expert-cache-mib" && i + 1 < argc) expert_cache_mib = std::atoi(argv[++i]);
         else if (a == "--ram-reserve-mib" && i + 1 < argc) opts.ram_reserve_mib = std::atoi(argv[++i]);
@@ -140,6 +210,9 @@ int main(int argc, char ** argv) {
         else if (a == "--draft-tap" && i + 1 < argc) draft_tap = argv[++i];
         else if (a == "--draft-conf" && i + 1 < argc) draft_conf = std::atof(argv[++i]);
         else if (a == "--df2-vocab" && i + 1 < argc) df2_vocab = std::atoi(argv[++i]);
+        else if (a == "--spec-suffix-bypass-len" && i + 1 < argc) {
+            spec_suffix_bypass_len = std::max(0, std::atoi(argv[++i]));
+        }
         else if (a == "--hot-head" && i + 1 < argc) hot_head_path = argv[++i];
         else if (a == "--hot-head-tau" && i + 1 < argc) opts.hot_head_tau = std::atof(argv[++i]);
         else if (a == "--mlock") lock_ram = true;
@@ -174,7 +247,7 @@ int main(int argc, char ** argv) {
                   a == "--n-gpu-layers" || a == "--fit" || a == "--reasoning-format" ||
                   a == "--timeout" || a == "--cache-ram" || a == "--ctx-checkpoints" ||
                   a == "-b" || a == "-ub" ||
-                  a == "--cpu-mask" || a == "--cpu-strict" || a == "--cpu-mask-batch" ||
+                  a == "--cpu-strict" || a == "--cpu-mask-batch" ||
                   a == "--cpu-strict-batch" || a == "--flash-attn" ||
                   a == "--cache-type-k" || a == "--cache-type-v") && i + 1 < argc) {
             ++i;
@@ -197,6 +270,11 @@ int main(int argc, char ** argv) {
 
     if (model_path.empty()) {
         std::fprintf(stderr, "Usage: quanta_core --model <path.gguf> [--port P | --decode N] [--threads N] [--ctx N]\n");
+        std::fprintf(stderr,
+                     "  Qwen4: --df2-vocab N --spec-suffix-bypass-len N --ple-cache-mb MiB --router-fp16\n"
+                     "         --slot-save-path PATH (CLI file or HTTP slots directory)\n"
+                     "         --streaming-prefetch | --no-streaming-prefetch\n"
+                     "  Linux: --cpu-mask HEX|LIST --cpu-cluster perf-only|all --madv-hugepage\n");
         return 1;
     }
 
@@ -331,6 +409,31 @@ int main(int argc, char ** argv) {
         opts.pack_lm_head = false;
     }
 
+#if defined(__linux__)
+    if (!cpu_mask_arg.empty() || !cpu_cluster_arg.empty()) {
+        if (cpu_mask_arg.empty() && cpu_cluster_arg != "all" &&
+            cpu_cluster_arg != "perf" && cpu_cluster_arg != "perf-only") {
+            std::fprintf(stderr, "--cpu-cluster expects perf-only or all\n");
+            return 1;
+        }
+        cpu_set_t allowed;
+        if (::sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+            std::perror("sched_getaffinity");
+            return 1;
+        }
+        auto & selection = qc::InferenceCpuAffinity::selected();
+        auto & cpus = selection.cpus;
+        cpus = cpu_mask_arg.empty() ? resolve_cpu_cluster(cpu_cluster_arg, allowed) : parse_cpu_mask_arg(cpu_mask_arg);
+        std::erase_if(cpus, [&](int cpu) { return !CPU_ISSET(cpu, &allowed); });
+        if (cpus.empty()) {
+            std::fprintf(stderr, "CPU selection has no cores in the process affinity mask\n");
+            return 1;
+        }
+        if (threads <= 0 || threads > static_cast<int>(cpus.size())) threads = static_cast<int>(cpus.size());
+        cpus.resize(static_cast<size_t>(threads));
+        selection.available = allowed;
+    }
+#endif
     qc::ThreadPool pool(threads);
 
     // Auto-dispatch MiniCPM5-15B-A2.5B (`minicpm5_moe`) -> dedicated 4-row NEON SDOT/SMMLA + LRU Slab Cache + Async Flash Prefetch engine!
@@ -844,6 +947,8 @@ int main(int argc, char ** argv) {
     // Auto-dispatch Qwen4Exp (Qwen4-35B-A3B / Qwen3.8-Flash-Next) -> dedicated Zero-LUT NEON/i8mm + pread PLE engine!
     if (arch_name == "qwen4exp") {
         qc::Qwen4ExpEngine q4(gguf, pool, opts);
+        if (madv_hugepage) q4.apply_hugepage_advice(true);
+        if (router_fp16) q4.set_router_fp16(true);
         if (test_tree_parity) {
             // Wave 10: Exhaustive 10-node branching tree parity + non-contiguous KV/DeltaNet/PLE commit parity test!
             // Prefix [785, 3974, 13876], then 10-node tree:
@@ -978,7 +1083,8 @@ int main(int argc, char ** argv) {
             } else if (!dflash2_path.empty() && spec_k > 0) {
                 if (!spec_k_set) spec_k = 7;
                 if (srv_df2.load(dflash2_path, q4.tok_embd_tensor(), q4.output_tensor(), pool, df2_vocab,
-                                 [&q4](int32_t tid, float * dst) { q4.read_tok_embd(tid, dst); })) {
+                                 [&q4](int32_t tid, float * dst) { q4.read_tok_embd(tid, dst); },
+                                 q4.packed_output_weight())) {
                     const bool blk_in = (draft_tap == "block-input" || draft_tap == "block_input" || draft_tap == "block");
                     q4.set_df2_taps(srv_df2.tap_layers(), blk_in);
                     std::printf("quanta_core [qwen4exp] server loaded DFlash2 drafter %s (B=%d, spec_k=%d, conf=%.2f, tree=%d/%d, tap=%s, vocab=%d, prepack=%d)\n",
@@ -991,6 +1097,7 @@ int main(int argc, char ** argv) {
                             draft_model_path.c_str(), spec_k, spec_min_p);
             }
             auto t1 = Clock::now();
+            const int lookup_limit = srv_df2.loaded() && spec_suffix_bypass_len == 0 ? 0 : opts.lookup_max_t;
             double load_s = std::chrono::duration<double>(t1 - t0).count();
             std::printf("quanta_core [qwen4exp] server loaded %s (%.2f GiB) in %.2fs | threads=%d | E=%d K=%d | ctx=%d | pin=%dM lru=%dM (%d slots) | PLE=%d (%dM) | embd=%dM | codec=%s | had=%u | k8v4=%d | E3=%d | DF2=%d (tree=%d) | MTP=%d | lookup=%d\n",
                         model_path.c_str(), gguf.file_size() / 1073741824.0, load_s,
@@ -998,14 +1105,16 @@ int main(int argc, char ** argv) {
                         q4.dense_pinned_mib(), q4.expert_cache_mib(), q4.expert_cache_slots(),
                         q4.config().has_ple ? 1 : 0, opts.ple_cache_mib, q4.embd_cache_enabled() ? opts.embd_cache_mib : 0,
                         q4.latin_active() ? opts.codec_spec.c_str() : "full", q4.config().hadamard_moe_mask, opts.kv_k8v4 ? 1 : 0,
-                        srv_e3.loaded() ? 1 : 0, srv_df2.loaded() ? 1 : 0, spec_tree ? 1 : 0, srv_mtp.loaded() ? 1 : 0, opts.lookup_max_t);
+                        srv_e3.loaded() ? 1 : 0, srv_df2.loaded() ? 1 : 0, spec_tree ? 1 : 0, srv_mtp.loaded() ? 1 : 0, lookup_limit);
             std::fflush(stdout);
+            q4.attach_spec_drafters(srv_df2.loaded() ? &srv_df2 : nullptr, nullptr,
+                                   srv_e3.loaded() ? &srv_e3 : nullptr, srv_mtp.loaded() ? &srv_mtp : nullptr);
             const char * env_key = std::getenv("LLAMA_API_KEY");
             qc::QuantaHttpServer<qc::Qwen4ExpEngine> server(q4, tok, alias, opts.max_ctx, env_key ? env_key : "",
                                                             slot_save_path, nullptr, &pool,
                                                             spec_k, spec_min_p,
                                                             srv_mtp.loaded() ? &srv_mtp : nullptr,
-                                                            opts.lookup_max_t,
+                                                            lookup_limit,
                                                             srv_df2.loaded() ? &srv_df2 : nullptr,
                                                             draft_conf, spec_tree, tree_max_nodes, tree_branch_thresh,
                                                             srv_e3.loaded() ? &srv_e3 : nullptr);
@@ -1024,6 +1133,10 @@ int main(int argc, char ** argv) {
         auto t1 = Clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
         if (prompt_ids.empty()) prompt_ids = {785, 3974, 13876};
+        if (prompt_ids.size() > static_cast<size_t>(opts.max_ctx)) {
+            std::fprintf(stderr, "Prompt exceeds loaded context size\n");
+            return 1;
+        }
         if (dflash2_path.empty() && draft_model_path.size() >= 5 &&
             draft_model_path.substr(draft_model_path.size() - 5) == ".pack") {
             dflash2_path = draft_model_path;
@@ -1046,7 +1159,8 @@ int main(int argc, char ** argv) {
             if (!spec_k_set) spec_k = 7;
             auto td_load0 = Clock::now();
             if (df2.load(dflash2_path, q4.tok_embd_tensor(), q4.output_tensor(), pool, df2_vocab,
-                         [&q4](int32_t tid, float * dst) { q4.read_tok_embd(tid, dst); })) {
+                         [&q4](int32_t tid, float * dst) { q4.read_tok_embd(tid, dst); },
+                         q4.packed_output_weight())) {
                 const bool blk_in = (draft_tap == "block-input" || draft_tap == "block_input" || draft_tap == "block");
                 q4.set_df2_taps(df2.tap_layers(), blk_in);
                 double df2_s = std::chrono::duration<double>(Clock::now() - td_load0).count();
@@ -1072,22 +1186,31 @@ int main(int argc, char ** argv) {
                     e3.loaded() ? 1 : 0, df2.loaded() ? 1 : 0, q4.prepacked_q4() ? 1 : 0, q4.packed_q4_count(), q4.adreno_active() ? 1 : 0);
         std::fflush(stdout);
         qc::SuffixDrafterV5 suffix;
+        q4.attach_spec_drafters(df2.loaded() ? &df2 : nullptr, &suffix,
+                               e3.loaded() ? &e3 : nullptr, mtp.loaded() ? &mtp : nullptr);
         for (int r = 0; r < repeats; ++r) {
             q4.reset_state();
             q4.reset_profile();
-            suffix.reset();
-            if (df2.loaded()) df2.reset();
-            if (e3.loaded()) e3.reset();
-            if (mtp.loaded()) mtp.reset();
             long flt0 = read_majflt();
             auto tp0 = Clock::now();
             const int P = static_cast<int>(prompt_ids.size());
-            q4.step_batch(prompt_ids.data(), P, P - 1, mtp.loaded());
-            if (df2.loaded()) {
-                df2.update_context(q4.batch_taps().data(), P, 0);
+            bool restored_slot = false;
+            if (!slot_save_path.empty()) {
+                std::vector<int32_t> slot_tokens;
+                restored_slot = q4.restore_slot(slot_save_path, slot_tokens, &prompt_ids);
+                if (restored_slot) std::printf("quanta_core [qwen4exp] restored %d prefix tokens from slot\n", P);
             }
-            if (e3.loaded()) {
-                e3.commit_accepted(q4.batch_taps().data(), prompt_ids.data(), P);
+            if (!restored_slot) {
+                q4.step_batch(prompt_ids.data(), P, P - 1, mtp.loaded());
+                if (df2.loaded()) df2.update_context(q4.batch_taps().data(), P, 0);
+                if (e3.loaded()) e3.commit_accepted(q4.batch_taps().data(), prompt_ids.data(), P);
+                if (!slot_save_path.empty()) {
+                    if (q4.save_slot(slot_save_path, prompt_ids)) {
+                        std::printf("quanta_core [qwen4exp] saved %d prefix tokens to slot\n", P);
+                    } else {
+                        std::fprintf(stderr, "quanta_core [qwen4exp] could not save prefix slot %s\n", slot_save_path.c_str());
+                    }
+                }
             }
             auto tp1 = Clock::now();
             long flt1 = read_majflt();
@@ -1104,10 +1227,12 @@ int main(int argc, char ** argv) {
                 std::vector<int32_t> hist = prompt_ids;
                 std::vector<float> cur_h;
                 if (mtp.loaded()) {
-                    for (int i = 0; i + 1 < P; ++i) {
-                        mtp.step(prompt_ids[i + 1], q4.batch_res_hc()[i].data(), i, false);
+                    if (!restored_slot) {
+                        for (int i = 0; i + 1 < P; ++i) {
+                            mtp.step(prompt_ids[i + 1], q4.batch_res_hc()[i].data(), i, false);
+                        }
                     }
-                    cur_h = q4.batch_res_hc()[P - 1];
+                    cur_h = q4.last_res_hc();
                 }
                 while (static_cast<int>(gen_ids.size()) < decode_steps) {
                     const int base_pos = q4.pos();
@@ -1119,11 +1244,15 @@ int main(int argc, char ** argv) {
                     bool used_tree = false;
                     qc::SpecTree tree {};
 
-                    if (opts.lookup_max_t > 0 && rem > 1) {
+                    if (opts.lookup_max_t > 0 && rem > 1 && (!df2.loaded() || spec_suffix_bypass_len > 0)) {
                         const int max_lookup = std::min({63, opts.lookup_max_t, rem - 1});
                         int mlen = 0;
-                        const int s_n = suffix.propose(hist, next_id, max_lookup, cand + 1, &mlen, /*min_mlen=*/3);
-                        if (s_n > 0 && (!(e3.loaded() || df2.loaded() || mtp.loaded()) || (mlen >= 4 && s_n >= 4))) {
+                        const int min_mlen = df2.loaded() ? std::max(2, spec_suffix_bypass_len) : 3;
+                        const int s_n = suffix.propose(hist, next_id, max_lookup, cand + 1, &mlen, min_mlen);
+                        const bool bypass = df2.loaded()
+                            ? qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(s_n, mlen, spec_suffix_bypass_len)
+                            : (!(e3.loaded() || mtp.loaded()) || (mlen >= 4 && s_n >= 4));
+                        if (s_n > 0 && bypass) {
                             n_draft = s_n;
                             used_suffix = true;
                             ++suffix_rds;
@@ -1240,7 +1369,7 @@ int main(int argc, char ** argv) {
                             if (e3.loaded())  e3.commit_accepted(gtaps.data(), gtoks, n_acc_path);
                             df2_ctx_ms += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
                         }
-                        suffix.note_accept(0);
+                        q4.note_suffix_accept(0);
                         next_id = (bonus >= 0) ? bonus : q4.argmax_vec(q4.batch_logits()[cur]);
                         continue;
                     }
@@ -1285,7 +1414,7 @@ int main(int argc, char ** argv) {
                         e3.commit_accepted(q4.batch_taps().data(), cand, 1 + n_acc);
                         df2_ctx_ms += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
                     }
-                    suffix.note_accept(used_suffix ? n_acc : 0);
+                    q4.note_suffix_accept(used_suffix ? n_acc : 0);
                     if (mtp.loaded() && base_pos > 0) {
                         if (used_suffix) {
                             mtp.truncate_kv(base_pos - 1);

@@ -1,12 +1,98 @@
 #pragma once
 
 #include "kernels.hpp"
+#include "pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace qc {
+
+// SM8750 (no L3, dual 12 MB L2 + 8 MB SLC): non-temporal streaming prefetch for
+// single-step / small-batch decode weights (prfm pldl1strm) avoids evicting
+// DeltaNet states and KV cache, while preserving temporal pldl1keep for activations
+// and large prefill batches.
+#ifndef QC_STREAMING_WEIGHT_PREFETCH
+#define QC_STREAMING_WEIGHT_PREFETCH 1
+#endif
+
+inline std::atomic<bool> & streaming_weight_prefetch_flag() {
+    static std::atomic<bool> flag{QC_STREAMING_WEIGHT_PREFETCH != 0};
+    return flag;
+}
+inline bool streaming_weight_prefetch_enabled() {
+    return streaming_weight_prefetch_flag().load(std::memory_order_relaxed);
+}
+inline void set_streaming_weight_prefetch(bool enable) {
+    streaming_weight_prefetch_flag().store(enable, std::memory_order_relaxed);
+}
+inline void prefetch_weight_decode(const void * p, bool use_strm) {
+    if (use_strm) prefetch_strm(p);
+    else          prefetch_l1(p);
+}
+
+#if defined(__linux__)
+// Set by the CLI before inference. Pin after begin_active() wakes the workers,
+// since ThreadPool reapplies its normal affinity when leaving idle.
+struct InferenceCpuAffinity {
+    std::vector<int> cpus;
+    cpu_set_t available{};
+
+    static InferenceCpuAffinity & selected() {
+        static InferenceCpuAffinity selection;
+        return selection;
+    }
+};
+#endif
+
+inline void begin_cpu_inference(ThreadPool & pool) {
+    pool.begin_active();
+#if defined(__linux__)
+    auto & selection = InferenceCpuAffinity::selected();
+    if (!selection.cpus.empty()) {
+        pool.run([](void * ctx, int tid, int) {
+            const auto & affinity = *static_cast<const InferenceCpuAffinity *>(ctx);
+            pin_current_thread(affinity.cpus[static_cast<size_t>(tid) % affinity.cpus.size()], &affinity.available);
+        }, &selection);
+    }
+#endif
+}
+
+// Compact FP16 x FP32 matvec for optional --router-fp16 (2x lower DRAM bandwidth than FP32)
+inline void matvec_f16_f32(const uint16_t * __restrict w_f16, int cols,
+                           int r0, int r1, const float * __restrict x_f32,
+                           float * __restrict dst) {
+    const bool strm = streaming_weight_prefetch_enabled();
+    for (int r = r0; r < r1; ++r) {
+        const uint16_t * row = w_f16 + static_cast<size_t>(r) * cols;
+        if (r + 2 < r1) prefetch_weight_decode(w_f16 + static_cast<size_t>(r + 2) * cols, strm);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0), a3 = vdupq_n_f32(0);
+        int i = 0;
+        for (; i + 15 < cols; i += 16) {
+            if (i + 64 < cols) prefetch_weight_decode(row + i + 64, strm);
+            float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(row + i));
+            float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(row + i + 8));
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)),  vld1q_f32(x_f32 + i +  0));
+            a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(h0)), vld1q_f32(x_f32 + i +  4));
+            a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_low_f16(h1)),  vld1q_f32(x_f32 + i +  8));
+            a3 = vfmaq_f32(a3, vcvt_f32_f16(vget_high_f16(h1)), vld1q_f32(x_f32 + i + 12));
+        }
+        float sum = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        for (; i < cols; ++i) sum += fp16_to_fp32(row[i]) * x_f32[i];
+        dst[r] = sum;
+#else
+        float sum = 0.0f;
+        for (int i = 0; i < cols; ++i) sum += fp16_to_fp32(row[i]) * x_f32[i];
+        dst[r] = sum;
+#endif
+    }
+}
 
 // ============================================================================
 // Multi-Token Batched NEON GEMM Kernels (4 rows x up to 4 tokens per micro-tile)
@@ -18,7 +104,8 @@ namespace qc {
 // 4 rows x B (1..4) tokens PackedQ4_0 x PreQ8_0_32: ZERO redundant sum(y)/fp16 + ARMv8.6 i8mm SMMLA for B==4!
 inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int row_off,
                                       const TileQ4_0_4r * __restrict t,
-                                      const PreQ8_0_32 * const * pys) {
+                                      const PreQ8_0_32 * const * pys,
+                                      bool strm_w = true) {
     const uint8x16_t m4b = vdupq_n_u8(0x0F);
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
@@ -34,7 +121,7 @@ inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
         };
 
         for (int i = 0; i < nb; ++i) {
-            if (i + 6 < nb) prefetch_l1(t + i + 6);
+            if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
 
             const uint8x16_t q0 = vld1q_u8(t[i].qs +  0);
@@ -111,7 +198,7 @@ inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
             return vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(a), vreinterpretq_s64_s8(b)));
         };
         for (int i = 0; i < nb; ++i) {
-            if (i + 6 < nb) prefetch_l1(t + i + 6);
+            if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
             const uint8x16_t q0 = vld1q_u8(t[i].qs +  0);
             const uint8x16_t q1 = vld1q_u8(t[i].qs + 16);
@@ -154,7 +241,7 @@ inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
 
     float32x4_t acc[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
     for (int i = 0; i < nb; ++i) {
-        if (i + 6 < nb) prefetch_l1(t + i + 6);
+        if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
         const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
         const uint8x16_t q0 = vld1q_u8(t[i].qs +  0);
         const uint8x16_t q1 = vld1q_u8(t[i].qs + 16);
@@ -190,7 +277,8 @@ inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
 // Uses ARMv8.6 i8mm (SMMLA: 2x8 x 8x2 = 32 MACs/instr, 0 horizontal adds!) for B==4 + algebraic zero-offset!
 inline void dot_packed_q4_0_q8_0_4r_bn(int nb, int B, float * const * dsts, int row_off,
                                        const TileQ4_0_4r * __restrict t,
-                                       const BlockQ8_0 * const * ys) {
+                                       const BlockQ8_0 * const * ys,
+                                       bool strm_w = true) {
     const uint8x16_t m4b  = vdupq_n_u8(0x0F);
     const int8x16_t  ones = vdupq_n_s8(1);
 
@@ -208,7 +296,7 @@ inline void dot_packed_q4_0_q8_0_4r_bn(int nb, int B, float * const * dsts, int 
         };
 
         for (int i = 0; i < nb; ++i) {
-            if (i + 6 < nb) prefetch_l1(t + i + 6);
+            if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
 
             // Unpack 4 weight rows (0..15 unsigned in int8, ZERO vsubq_s8!)
@@ -291,7 +379,7 @@ inline void dot_packed_q4_0_q8_0_4r_bn(int nb, int B, float * const * dsts, int 
     // Generic B=1..3 fallback (algebraic zero-offset SDOT!)
     float32x4_t acc[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
     for (int i = 0; i < nb; ++i) {
-        if (i + 6 < nb) prefetch_l1(t + i + 6);
+        if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
         const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
         const uint8x16_t q0 = vld1q_u8(t[i].qs +  0);
         const uint8x16_t q1 = vld1q_u8(t[i].qs + 16);
@@ -329,7 +417,8 @@ template <bool Sym = false>
 inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
                                const void * vx0, const void * vx1,
                                const void * vx2, const void * vx3,
-                               const PreQ8_0_64 * const * pys) {
+                               const PreQ8_0_64 * const * pys,
+                               bool strm_w = true) {
     const BlockQ2_0 * xs[4] = {
         static_cast<const BlockQ2_0 *>(vx0), static_cast<const BlockQ2_0 *>(vx1),
         static_cast<const BlockQ2_0 *>(vx2), static_cast<const BlockQ2_0 *>(vx3)
@@ -355,8 +444,8 @@ inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
 
         for (int i = 0; i < nb; ++i) {
             if ((i & 3) == 0 && i + 8 < nb) {
-                prefetch_l1(xs[0] + i + 8); prefetch_l1(xs[1] + i + 8);
-                prefetch_l1(xs[2] + i + 8); prefetch_l1(xs[3] + i + 8);
+                prefetch_weight_decode(xs[0] + i + 8, strm_w); prefetch_weight_decode(xs[1] + i + 8, strm_w);
+                prefetch_weight_decode(xs[2] + i + 8, strm_w); prefetch_weight_decode(xs[3] + i + 8, strm_w);
             }
             const uint16_t hd[4] = { xs[0][i].d, xs[1][i].d, xs[2][i].d, xs[3][i].d };
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -418,8 +507,8 @@ inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
         };
         for (int i = 0; i < nb; ++i) {
             if ((i & 3) == 0 && i + 8 < nb) {
-                prefetch_l1(xs[0] + i + 8); prefetch_l1(xs[1] + i + 8);
-                prefetch_l1(xs[2] + i + 8); prefetch_l1(xs[3] + i + 8);
+                prefetch_weight_decode(xs[0] + i + 8, strm_w); prefetch_weight_decode(xs[1] + i + 8, strm_w);
+                prefetch_weight_decode(xs[2] + i + 8, strm_w); prefetch_weight_decode(xs[3] + i + 8, strm_w);
             }
             const uint16_t hd[4] = { xs[0][i].d, xs[1][i].d, xs[2][i].d, xs[3][i].d };
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -465,8 +554,8 @@ inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
 
     for (int i = 0; i < nb; ++i) {
         if ((i & 3) == 0 && i + 8 < nb) {
-            prefetch_l1(xs[0] + i + 8); prefetch_l1(xs[1] + i + 8);
-            prefetch_l1(xs[2] + i + 8); prefetch_l1(xs[3] + i + 8);
+            prefetch_weight_decode(xs[0] + i + 8, strm_w); prefetch_weight_decode(xs[1] + i + 8, strm_w);
+            prefetch_weight_decode(xs[2] + i + 8, strm_w); prefetch_weight_decode(xs[3] + i + 8, strm_w);
         }
         const uint16_t hd[4] = { xs[0][i].d, xs[1][i].d, xs[2][i].d, xs[3][i].d };
         const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -509,7 +598,8 @@ inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
 template <bool Sym = false>
 inline void dot_packed_q2_0_pre_4r_bn(int nb, int B, float * const * dsts, int row_off,
                                       const TileQ4_0_4r * __restrict t,
-                                      const PreQ8_0_64 * const * pys) {
+                                      const PreQ8_0_64 * const * pys,
+                                      bool strm_w = true) {
     const uint8x16_t m3 = vdupq_n_u8(3);
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
@@ -529,7 +619,7 @@ inline void dot_packed_q2_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
         };
 
         for (int i = 0; i < nb; ++i) {
-            if (i + 6 < nb) prefetch_l1(t + i + 6);
+            if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
             const uint8x16_t r0 = vld1q_u8(t[i].qs +  0);
             const uint8x16_t r1 = vld1q_u8(t[i].qs + 16);
@@ -586,7 +676,7 @@ inline void dot_packed_q2_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
             return vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(a), vreinterpretq_s64_s8(b)));
         };
         for (int i = 0; i < nb; ++i) {
-            if (i + 6 < nb) prefetch_l1(t + i + 6);
+            if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
             const uint8x16_t r0 = vld1q_u8(t[i].qs +  0);
             const uint8x16_t r1 = vld1q_u8(t[i].qs + 16);
@@ -629,7 +719,7 @@ inline void dot_packed_q2_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
     float32x4_t a23[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
 
     for (int i = 0; i < nb; ++i) {
-        if (i + 6 < nb) prefetch_l1(t + i + 6);
+        if (i + 6 < nb) prefetch_weight_decode(t + i + 6, strm_w);
         const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(t[i].d)));
         const float32x4_t vd01 = vzip1q_f32(vd, vd);
         const float32x4_t vd23 = vzip2q_f32(vd, vd);
@@ -668,7 +758,7 @@ inline void dot_packed_q2_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
 
 #else
 inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int row_off,
-                                      const TileQ4_0_4r * t, const PreQ8_0_32 * const * pys) {
+                                      const TileQ4_0_4r * t, const PreQ8_0_32 * const * pys, bool /*strm_w*/ = true) {
 #if defined(__AVX2__) && defined(__FMA__)
     const __m128i m4b = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -693,13 +783,14 @@ inline void dot_packed_q4_0_pre_4r_bn(int nb, int B, float * const * dsts, int r
 #endif
 }
 inline void dot_packed_q4_0_q8_0_4r_bn(int nb, int B, float * const * dsts, int row_off,
-                                       const TileQ4_0_4r * t, const BlockQ8_0 * const * ys) {
+                                       const TileQ4_0_4r * t, const BlockQ8_0 * const * ys,
+                                       bool /*strm_w*/ = true) {
     for (int b = 0; b < B; ++b) dot_packed_q4_0_q8_0_4r(nb, dsts[b] + row_off, t, ys[b]);
 }
 template <bool Sym = false>
 inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
                                const void * vx0, const void * vx1, const void * vx2, const void * vx3,
-                               const PreQ8_0_64 * const * pys) {
+                               const PreQ8_0_64 * const * pys, bool /*strm_w*/ = true) {
 #if defined(__AVX2__) && defined(__FMA__)
     if (B == 1) {
         dot_q2_0_pre_4r<Sym>(n, dsts[0] + row_off, vx0, vx1, vx2, vx3, pys[0]);
@@ -750,7 +841,7 @@ inline void dot_q2_0_pre_4r_bn(int n, int B, float * const * dsts, int row_off,
 }
 template <bool Sym = false>
 inline void dot_packed_q2_0_pre_4r_bn(int nb, int B, float * const * dsts, int row_off,
-                                      const TileQ4_0_4r * t, const PreQ8_0_64 * const * pys) {
+                                      const TileQ4_0_4r * t, const PreQ8_0_64 * const * pys, bool /*strm_w*/ = true) {
 #if defined(__AVX2__) && defined(__FMA__)
     if (B == 1) {
         dot_packed_q2_0_pre_4r<Sym>(nb, dsts[0] + row_off, t, pys[0]);
@@ -806,12 +897,13 @@ inline void matvec_packed_q4_0_pre_batch(const PackedQ4_0 & m, int r0, int r1,
         matvec_packed_q4_0_pre(m, r0, r1, pys[0], dsts[0]);
         return;
     }
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
     int r = r0;
     for (; r + 3 < r1; r += 4) {
         const TileQ4_0_4r * t = m.tiles + static_cast<size_t>(r / 4) * m.nb;
         for (int b0 = 0; b0 < B; b0 += 4) {
             const int bn = std::min(4, B - b0);
-            dot_packed_q4_0_pre_4r_bn(m.nb, bn, dsts + b0, r, t, pys + b0);
+            dot_packed_q4_0_pre_4r_bn(m.nb, bn, dsts + b0, r, t, pys + b0, strm_w);
         }
     }
     if (r < r1) {
@@ -820,15 +912,56 @@ inline void matvec_packed_q4_0_pre_batch(const PackedQ4_0 & m, int r0, int r1,
             const int bn = std::min(4, B - b0);
             float tmp[4][4];
             float * tptrs[4] = { tmp[0], tmp[1], tmp[2], tmp[3] };
-            dot_packed_q4_0_pre_4r_bn(m.nb, bn, tptrs, 0, t, pys + b0);
+            dot_packed_q4_0_pre_4r_bn(m.nb, bn, tptrs, 0, t, pys + b0, strm_w);
             for (int b = 0; b < bn; ++b)
                 for (int j = 0; r + j < r1; ++j) dsts[b0 + b][r + j] = tmp[b][j];
         }
     }
 }
 
+// Tile-local variant writing rows [r0..r1) into dsts[b][0..(r1-r0)) with zero UB (used by DFlash2 draft head)
+inline void matvec_packed_q4_0_pre_batch_tile(const PackedQ4_0 & m, int r0, int r1,
+                                              const PreQ8_0_32 * const * pys, int B, float * const * dsts) {
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
+    int r = r0;
+    if ((r & 3) != 0 && r < r1) {
+        const int g = r / 4;
+        const int lane0 = r & 3;
+        const int take = std::min(4 - lane0, r1 - r);
+        const TileQ4_0_4r * t = m.tiles + static_cast<size_t>(g) * m.nb;
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            const int bn = std::min(4, B - b0);
+            float tmp[4][4];
+            float * tptrs[4] = { tmp[0], tmp[1], tmp[2], tmp[3] };
+            dot_packed_q4_0_pre_4r_bn(m.nb, bn, tptrs, 0, t, pys + b0, strm_w);
+            for (int b = 0; b < bn; ++b)
+                for (int j = 0; j < take; ++j) dsts[b0 + b][j] = tmp[b][lane0 + j];
+        }
+        r += take;
+    }
+    for (; r + 3 < r1; r += 4) {
+        const TileQ4_0_4r * t = m.tiles + static_cast<size_t>(r / 4) * m.nb;
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            const int bn = std::min(4, B - b0);
+            dot_packed_q4_0_pre_4r_bn(m.nb, bn, dsts + b0, r - r0, t, pys + b0, strm_w);
+        }
+    }
+    if (r < r1) {
+        const TileQ4_0_4r * t = m.tiles + static_cast<size_t>(r / 4) * m.nb;
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            const int bn = std::min(4, B - b0);
+            float tmp[4][4];
+            float * tptrs[4] = { tmp[0], tmp[1], tmp[2], tmp[3] };
+            dot_packed_q4_0_pre_4r_bn(m.nb, bn, tptrs, 0, t, pys + b0, strm_w);
+            for (int b = 0; b < bn; ++b)
+                for (int j = 0; r + j < r1; ++j) dsts[b0 + b][(r - r0) + j] = tmp[b][j];
+        }
+    }
+}
+
 inline void matvec_packed_q4_0_batch(const PackedQ4_0 & m, int r0, int r1,
                                      const BlockQ8_0 * const * xs, int B, float * const * dsts) {
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
     if (B == 1) {
         matvec_packed_q4_0(m, r0, r1, xs[0], dsts[0]);
         return;
@@ -838,7 +971,7 @@ inline void matvec_packed_q4_0_batch(const PackedQ4_0 & m, int r0, int r1,
         const TileQ4_0_4r * t = m.tiles + static_cast<size_t>(r / 4) * m.nb;
         for (int b0 = 0; b0 < B; b0 += 4) {
             const int bn = std::min(4, B - b0);
-            dot_packed_q4_0_q8_0_4r_bn(m.nb, bn, dsts + b0, r, t, xs + b0);
+            dot_packed_q4_0_q8_0_4r_bn(m.nb, bn, dsts + b0, r, t, xs + b0, strm_w);
         }
     }
     if (r < r1) {
@@ -847,7 +980,7 @@ inline void matvec_packed_q4_0_batch(const PackedQ4_0 & m, int r0, int r1,
             const int bn = std::min(4, B - b0);
             float tmp[4][4];
             float * tptrs[4] = { tmp[0], tmp[1], tmp[2], tmp[3] };
-            dot_packed_q4_0_q8_0_4r_bn(m.nb, bn, tptrs, 0, t, xs + b0);
+            dot_packed_q4_0_q8_0_4r_bn(m.nb, bn, tptrs, 0, t, xs + b0, strm_w);
             for (int b = 0; b < bn; ++b)
                 for (int j = 0; r + j < r1; ++j) dsts[b0 + b][r + j] = tmp[b][j];
         }
@@ -857,6 +990,7 @@ inline void matvec_packed_q4_0_batch(const PackedQ4_0 & m, int r0, int r1,
 template <bool Sym>
 inline void matvec_packed_q2_0_pre_batch_impl(const PackedQ4_0 & m, int r0, int r1,
                                               const PreQ8_0_64 * const * pys, int B, float * const * dsts) {
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
     if (B == 1) {
         matvec_packed_q2_0_pre(m, r0, r1, pys[0], dsts[0], Sym);
         return;
@@ -866,7 +1000,7 @@ inline void matvec_packed_q2_0_pre_batch_impl(const PackedQ4_0 & m, int r0, int 
         const TileQ4_0_4r * t = m.tiles + static_cast<size_t>(r / 4) * m.nb;
         for (int b0 = 0; b0 < B; b0 += 4) {
             const int bn = std::min(4, B - b0);
-            dot_packed_q2_0_pre_4r_bn<Sym>(m.nb, bn, dsts + b0, r, t, pys + b0);
+            dot_packed_q2_0_pre_4r_bn<Sym>(m.nb, bn, dsts + b0, r, t, pys + b0, strm_w);
         }
     }
     if (r < r1) {
@@ -875,7 +1009,7 @@ inline void matvec_packed_q2_0_pre_batch_impl(const PackedQ4_0 & m, int r0, int 
             const int bn = std::min(4, B - b0);
             float tmp[4][4];
             float * tptrs[4] = { tmp[0], tmp[1], tmp[2], tmp[3] };
-            dot_packed_q2_0_pre_4r_bn<Sym>(m.nb, bn, tptrs, 0, t, pys + b0);
+            dot_packed_q2_0_pre_4r_bn<Sym>(m.nb, bn, tptrs, 0, t, pys + b0, strm_w);
             for (int b = 0; b < bn; ++b)
                 for (int j = 0; r + j < r1; ++j) dsts[b0 + b][r + j] = tmp[b][j];
         }
@@ -897,18 +1031,19 @@ inline void matvec_q2_0_pre_batch_impl(const uint8_t * base, size_t row_stride, 
         matvec_q2_0_pre(base, row_stride, k, r0, r1, pys[0], dsts[0], Sym);
         return;
     }
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
     int r = r0;
     for (; r + 3 < r1; r += 4) {
         const uint8_t * p = base + r * row_stride;
         if (r + 7 < r1) {
-            prefetch_l1(p + 4 * row_stride);
-            prefetch_l1(p + 5 * row_stride);
-            prefetch_l1(p + 6 * row_stride);
-            prefetch_l1(p + 7 * row_stride);
+            prefetch_weight_decode(p + 4 * row_stride, strm_w);
+            prefetch_weight_decode(p + 5 * row_stride, strm_w);
+            prefetch_weight_decode(p + 6 * row_stride, strm_w);
+            prefetch_weight_decode(p + 7 * row_stride, strm_w);
         }
         for (int b0 = 0; b0 < B; b0 += 4) {
             const int bn = std::min(4, B - b0);
-            dot_q2_0_pre_4r_bn<Sym>(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, pys + b0);
+            dot_q2_0_pre_4r_bn<Sym>(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, pys + b0, strm_w);
         }
     }
     if (r < r1) {
@@ -920,7 +1055,7 @@ inline void matvec_q2_0_pre_batch_impl(const uint8_t * base, size_t row_stride, 
             const int bn = std::min(4, B - b0);
             float tmp[4][4];
             float * tptrs[4] = { tmp[0], tmp[1], tmp[2], tmp[3] };
-            dot_q2_0_pre_4r_bn<Sym>(k, bn, tptrs, 0, p0, p1, p2, p3, pys + b0);
+            dot_q2_0_pre_4r_bn<Sym>(k, bn, tptrs, 0, p0, p1, p2, p3, pys + b0, strm_w);
             for (int b = 0; b < bn; ++b)
                 for (int j = 0; r + j < r1; ++j) dsts[b0 + b][r + j] = tmp[b][j];
         }
@@ -1020,7 +1155,8 @@ inline void matvec_tmac_q2_batch(const uint8_t * base, int k, int r0, int r1,
 inline void dot_q8_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
                                 const void * vx0, const void * vx1,
                                 const void * vx2, const void * vx3,
-                                const BlockQ8_0 * const * ys) {
+                                const BlockQ8_0 * const * ys,
+                                [[maybe_unused]] bool strm_w = true) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
     if (B >= 3) {
         const auto * x0 = static_cast<const BlockQ8_0 *>(vx0);
@@ -1039,8 +1175,8 @@ inline void dot_q8_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
         };
         for (int i = 0; i < nb; ++i) {
             if ((i & 3) == 0 && i + 8 < nb) {
-                prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
             }
             const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1112,8 +1248,8 @@ inline void dot_q8_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
         };
         for (int i = 0; i < nb; ++i) {
             if ((i & 3) == 0 && i + 8 < nb) {
-                prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
             }
             const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
             const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1180,7 +1316,8 @@ inline void dot_q8_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
 inline void dot_q4_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
                                 const void * vx0, const void * vx1,
                                 const void * vx2, const void * vx3,
-                                const BlockQ8_0 * const * ys) {
+                                const BlockQ8_0 * const * ys,
+                                [[maybe_unused]] bool strm_w = true) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
     if (B >= 2) {
         const auto * x0 = static_cast<const BlockQ4_0 *>(vx0);
@@ -1202,8 +1339,8 @@ inline void dot_q4_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
             float32x4_t acc2 = vdupq_n_f32(0), acc3 = vdupq_n_f32(0);
             for (int i = 0; i < nb; ++i) {
                 if ((i & 3) == 0 && i + 8 < nb) {
-                    prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                    prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                    prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                    prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
                 }
                 const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
                 const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1270,8 +1407,8 @@ inline void dot_q4_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
             float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
             for (int i = 0; i < nb; ++i) {
                 if ((i & 3) == 0 && i + 8 < nb) {
-                    prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                    prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                    prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                    prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
                 }
                 const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
                 const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1349,7 +1486,8 @@ inline void dot_q4_0_q8_0_4r_bn(int k, int B, float * const * dsts, int row_off,
 inline void dot_q4_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
                                const void * vx0, const void * vx1,
                                const void * vx2, const void * vx3,
-                               const PreQ8_0_32 * const * pys) {
+                               const PreQ8_0_32 * const * pys,
+                               [[maybe_unused]] bool strm_w = true) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
     if (B >= 2) {
         const auto * x0 = static_cast<const BlockQ4_0 *>(vx0);
@@ -1370,8 +1508,8 @@ inline void dot_q4_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
             float32x4_t acc2 = vdupq_n_f32(0), acc3 = vdupq_n_f32(0);
             for (int i = 0; i < nb; ++i) {
                 if ((i & 3) == 0 && i + 8 < nb) {
-                    prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                    prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                    prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                    prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
                 }
                 const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
                 const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1443,8 +1581,8 @@ inline void dot_q4_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
             float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
             for (int i = 0; i < nb; ++i) {
                 if ((i & 3) == 0 && i + 8 < nb) {
-                    prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                    prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                    prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                    prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
                 }
                 const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
                 const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1492,7 +1630,8 @@ inline void dot_q4_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
 inline void dot_q8_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
                                const void * vx0, const void * vx1,
                                const void * vx2, const void * vx3,
-                               const PreQ8_0_32 * const * pys) {
+                               const PreQ8_0_32 * const * pys,
+                               [[maybe_unused]] bool strm_w = true) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
     if (B >= 2) {
         const auto * x0 = static_cast<const BlockQ8_0 *>(vx0);
@@ -1512,8 +1651,8 @@ inline void dot_q8_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
             float32x4_t acc2 = vdupq_n_f32(0), acc3 = vdupq_n_f32(0);
             for (int i = 0; i < nb; ++i) {
                 if ((i & 3) == 0 && i + 8 < nb) {
-                    prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                    prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                    prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                    prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
                 }
                 const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
                 const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1573,8 +1712,8 @@ inline void dot_q8_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
             float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
             for (int i = 0; i < nb; ++i) {
                 if ((i & 3) == 0 && i + 8 < nb) {
-                    prefetch_l1(x0 + i + 8); prefetch_l1(x1 + i + 8);
-                    prefetch_l1(x2 + i + 8); prefetch_l1(x3 + i + 8);
+                    prefetch_weight_decode(x0 + i + 8, strm_w); prefetch_weight_decode(x1 + i + 8, strm_w);
+                    prefetch_weight_decode(x2 + i + 8, strm_w); prefetch_weight_decode(x3 + i + 8, strm_w);
                 }
                 const uint16_t hd[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
                 const float32x4_t vd = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(hd)));
@@ -1612,13 +1751,14 @@ inline void dot_q8_0_pre_4r_bn(int k, int B, float * const * dsts, int row_off,
 inline void matvec_rows_pre32_batch(TensorType type, const uint8_t * base, size_t row_stride, int k,
                                     int r0, int r1, const PreQ8_0_32 * const * pys,
                                     const BlockQ8_0 * const * x_q8, int B, float * const * dsts) {
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
     int r = r0;
     if (type == TensorType::Q4_0) {
         for (; r + 3 < r1; r += 4) {
             const uint8_t * p = base + r * row_stride;
             for (int b0 = 0; b0 < B; b0 += 4) {
                 const int bn = std::min(4, B - b0);
-                dot_q4_0_pre_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, pys + b0);
+                dot_q4_0_pre_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, pys + b0, strm_w);
             }
         }
         for (; r < r1; ++r) {
@@ -1630,7 +1770,7 @@ inline void matvec_rows_pre32_batch(TensorType type, const uint8_t * base, size_
             const uint8_t * p = base + r * row_stride;
             for (int b0 = 0; b0 < B; b0 += 4) {
                 const int bn = std::min(4, B - b0);
-                dot_q8_0_pre_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, pys + b0);
+                dot_q8_0_pre_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, pys + b0, strm_w);
             }
         }
         for (; r < r1; ++r) {
@@ -2291,6 +2431,7 @@ inline void matvec_rows_batch(TensorType type, const uint8_t * base, size_t row_
                               int r0, int r1, const float * const * x_f32,
                               const BlockQ8_0 * const * x_q8, const BlockQ8_K * const * x_q8k,
                               int B, float * const * dsts) {
+    const bool strm_w = (B <= 8) && streaming_weight_prefetch_enabled();
     if (B == 1) {
         matvec_rows(type, base, row_stride, k, r0, r1,
                     x_f32 ? x_f32[0] : nullptr,
@@ -2349,7 +2490,7 @@ inline void matvec_rows_batch(TensorType type, const uint8_t * base, size_t row_
             const uint8_t * p = base + r * row_stride;
             for (int b0 = 0; b0 < B; b0 += 4) {
                 const int bn = std::min(4, B - b0);
-                dot_q8_0_q8_0_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, x_q8 + b0);
+                dot_q8_0_q8_0_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, x_q8 + b0, strm_w);
             }
         }
         for (; r < r1; ++r) {
@@ -2364,7 +2505,7 @@ inline void matvec_rows_batch(TensorType type, const uint8_t * base, size_t row_
             const uint8_t * p = base + r * row_stride;
             for (int b0 = 0; b0 < B; b0 += 4) {
                 const int bn = std::min(4, B - b0);
-                dot_q4_0_q8_0_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, x_q8 + b0);
+                dot_q4_0_q8_0_4r_bn(k, bn, dsts + b0, r, p, p + row_stride, p + 2 * row_stride, p + 3 * row_stride, x_q8 + b0, strm_w);
             }
         }
         for (; r < r1; ++r) {

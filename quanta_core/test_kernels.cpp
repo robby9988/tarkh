@@ -3,11 +3,14 @@
 #include "http_server.hpp"
 #include "kernels.hpp"
 #include "kv_store.hpp"
+#include "qwen4exp.hpp"
 #include "speculate.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <vector>
 
@@ -15,7 +18,243 @@ static bool near(float a, float b, float tol = 1e-3f) {
     return std::fabs(a - b) <= tol + tol * std::fabs(b);
 }
 
-int main() {
+
+// Minimal synthetic GGUF v3 writer for testing Qwen4ExpEngine (DeltaNet + FullAttn + PLE + MoE + Slot Cache)
+static void write_synthetic_qwen4exp_gguf(const std::string & path) {
+    struct KvEntry {
+        std::string key;
+        uint32_t vtype;
+        uint32_t u32 = 0;
+        float f32 = 0.0f;
+        std::string str;
+        std::vector<uint8_t> arr_b;
+        std::vector<int32_t> arr_i32;
+        std::vector<std::string> arr_str;
+        uint32_t arr_elem_type = 0;
+    };
+    struct TensorEntry {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t type;
+        std::vector<uint8_t> bytes;
+    };
+
+    constexpr int L = 2; // layer 0: DeltaNet recurrent, layer 1: FullAttn + PLE
+    constexpr int H = 64, NH = 4, NKV = 2, HD = 32, NROT = 16;
+    constexpr int MI = 64, SI = 64, E = 4, K = 2, HC = 2, LR = 32;
+    constexpr int DK = 32, NG = 2, NV = 4, CK = 4, V = 64;
+    constexpr int HC_DIM = HC * H;
+    constexpr int K_DIM = NG * DK;
+    constexpr int V_DIM = NV * DK;
+    constexpr int C_DIM = 2 * K_DIM + V_DIM;
+    constexpr int QKVZ_DIM = C_DIM + V_DIM;
+
+    std::vector<KvEntry> kvs;
+    auto add_str = [&](const std::string & k, const std::string & v) {
+        KvEntry e; e.key = k; e.vtype = 8; e.str = v; kvs.push_back(std::move(e));
+    };
+    auto add_u32 = [&](const std::string & k, uint32_t v) {
+        KvEntry e; e.key = k; e.vtype = 4; e.u32 = v; kvs.push_back(std::move(e));
+    };
+    auto add_f32 = [&](const std::string & k, float v) {
+        KvEntry e; e.key = k; e.vtype = 6; e.f32 = v; kvs.push_back(std::move(e));
+    };
+    auto add_arr_b = [&](const std::string & k, std::vector<uint8_t> v) {
+        KvEntry e; e.key = k; e.vtype = 9; e.arr_elem_type = 7; e.arr_b = std::move(v); kvs.push_back(std::move(e));
+    };
+    auto add_arr_i32 = [&](const std::string & k, std::vector<int32_t> v) {
+        KvEntry e; e.key = k; e.vtype = 9; e.arr_elem_type = 5; e.arr_i32 = std::move(v); kvs.push_back(std::move(e));
+    };
+
+    add_str("general.architecture", "qwen4exp");
+    KvEntry vocab;
+    vocab.key = "tokenizer.ggml.tokens";
+    vocab.vtype = 9;
+    vocab.arr_elem_type = 8;
+    for (int i = 0; i < V; ++i) vocab.arr_str.emplace_back(1, static_cast<char>('!' + i));
+    kvs.push_back(std::move(vocab));
+    add_str("tokenizer.ggml.pre", "qwen4");
+    add_u32("tokenizer.ggml.eos_token_id", 63);
+    add_u32("qwen4exp.block_count", L);
+    add_u32("qwen4exp.embedding_length", H);
+    add_u32("qwen4exp.attention.head_count", NH);
+    add_u32("qwen4exp.attention.head_count_kv", NKV);
+    add_u32("qwen4exp.attention.key_length", HD);
+    add_u32("qwen4exp.rope.dimension_count", NROT);
+    add_u32("qwen4exp.expert_feed_forward_length", MI);
+    add_u32("qwen4exp.expert_shared_feed_forward_length", SI);
+    add_u32("qwen4exp.expert_count", E);
+    add_u32("qwen4exp.expert_used_count", K);
+    add_u32("qwen4exp.hyper_connection.count", HC);
+    add_u32("qwen4exp.hyper_connection.low_rank", LR);
+    add_u32("qwen4exp.ssm.state_size", DK);
+    add_u32("qwen4exp.ssm.group_count", NG);
+    add_u32("qwen4exp.ssm.time_step_rank", NV);
+    add_u32("qwen4exp.ssm.conv_kernel", CK);
+    add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    add_f32("qwen4exp.rope.freq_base", 10000.0f);
+    add_arr_b("qwen4exp.attention.recurrent_layers", {1, 0});
+    // PLE at layer 1: ngram_size=3, heads_per_ngram=1 -> ple_n_heads=2, ple_head_dim=32 (2*32=64=H)
+    add_arr_i32("qwen4exp.ple.layers", {1});
+    add_u32("qwen4exp.ple.ngram_size", 3);
+    add_u32("qwen4exp.ple.heads_per_ngram", 1);
+    add_u32("qwen4exp.embedding_length_per_layer_input", 32);
+    add_u32("qwen4exp.ple.conv_kernel", 4);
+    add_u32("qwen4exp.ple.eos_token_id", 63);
+    add_arr_i32("qwen4exp.ple.layer_multipliers", {131, 257, 521});
+    add_arr_i32("qwen4exp.ple.head_offsets", {0, 64});
+    add_arr_i32("qwen4exp.ple.head_vocab_sizes", {64, 64});
+
+    std::mt19937 g_rng(12345);
+    std::uniform_real_distribution<float> g_dist(-0.08f, 0.08f);
+    std::vector<TensorEntry> tensors;
+    auto add_f32_t = [&](const std::string & name, std::vector<uint64_t> dims, float scale = 1.0f, float bias = 0.0f) {
+        size_t n = 1;
+        for (auto d : dims) n *= static_cast<size_t>(d);
+        TensorEntry te;
+        te.name = name;
+        te.dims = std::move(dims);
+        te.type = static_cast<uint32_t>(qc::TensorType::F32);
+        te.bytes.resize(n * sizeof(float));
+        float * p = reinterpret_cast<float *>(te.bytes.data());
+        for (size_t i = 0; i < n; ++i) p[i] = g_dist(g_rng) * scale + bias;
+        tensors.push_back(std::move(te));
+    };
+
+    add_f32_t("token_embd.weight", {H, V}, 1.0f);
+    {
+        TensorEntry te;
+        te.name = "output.weight";
+        te.dims = {H, V};
+        te.type = static_cast<uint32_t>(qc::TensorType::Q4_0);
+        for (int r = 0; r < V; ++r) {
+            float row[H];
+            for (float & x : row) x = g_dist(g_rng);
+            qc::BlockQ4_0 blocks[H / 32];
+            qc::quantize_q4_0(row, blocks, H);
+            const auto * bytes = reinterpret_cast<const uint8_t *>(blocks);
+            te.bytes.insert(te.bytes.end(), bytes, bytes + sizeof(blocks));
+        }
+        tensors.push_back(std::move(te));
+    }
+    add_f32_t("output_hc_norm.weight", {HC_DIM}, 0.1f, 1.0f);
+    add_f32_t("output_hc_down.weight", {HC_DIM, LR}, 0.5f);
+    add_f32_t("output_hc_up.weight", {LR, HC}, 0.5f);
+
+    // PLE table: 128 rows x 32 elems in Q4_0 (18 bytes per row).
+    {
+        TensorEntry te;
+        te.name = "per_layer_token_embd.weight";
+        te.dims = {32, 128};
+        te.type = static_cast<uint32_t>(qc::TensorType::Q4_0);
+        te.bytes.resize(128 * sizeof(qc::BlockQ4_0));
+        auto * blks = reinterpret_cast<qc::BlockQ4_0 *>(te.bytes.data());
+        for (int r = 0; r < 128; ++r) {
+            float row[32];
+            for (int j = 0; j < 32; ++j) row[j] = g_dist(g_rng);
+            qc::quantize_q4_0(row, &blks[r], 32);
+        }
+        tensors.push_back(std::move(te));
+    }
+
+    for (int l = 0; l < L; ++l) {
+        std::string p = "blk." + std::to_string(l) + ".";
+        add_f32_t(p + "hc_attn_norm.weight", {HC_DIM}, 0.1f, 1.0f);
+        add_f32_t(p + "hc_attn_up.weight", {LR, HC_DIM}, 0.5f);
+        add_f32_t(p + "hc_attn_down_inject.weight", {HC_DIM, LR + HC}, 0.5f);
+        add_f32_t(p + "hc_ffn_norm.weight", {HC_DIM}, 0.1f, 1.0f);
+        add_f32_t(p + "hc_ffn_up.weight", {LR, HC_DIM}, 0.5f);
+        add_f32_t(p + "hc_ffn_down_inject.weight", {HC_DIM, LR + HC}, 0.5f);
+
+        if (l == 0) {
+            add_f32_t(p + "attn_qkv_gate.weight", {H, QKVZ_DIM}, 0.5f);
+            add_f32_t(p + "ssm_conv1d.weight", {CK, C_DIM}, 0.5f);
+            add_f32_t(p + "ssm_dt.bias", {NV}, 0.2f);
+            add_f32_t(p + "ssm_a", {NV}, 0.2f, -1.0f);
+            add_f32_t(p + "ssm_beta_alpha.weight", {H, 2 * NV}, 0.5f);
+            add_f32_t(p + "ssm_norm.weight", {DK}, 0.1f, 1.0f);
+            add_f32_t(p + "ssm_out.weight", {V_DIM, H}, 0.5f);
+        } else {
+            add_f32_t(p + "attn_q.weight", {H, NH * HD * 2}, 0.5f);
+            add_f32_t(p + "attn_k.weight", {H, NKV * HD}, 0.5f);
+            add_f32_t(p + "attn_v.weight", {H, NKV * HD}, 0.5f);
+            add_f32_t(p + "attn_output.weight", {NH * HD, H}, 0.5f);
+            add_f32_t(p + "attn_q_norm.weight", {HD}, 0.1f, 1.0f);
+            add_f32_t(p + "attn_k_norm.weight", {HD}, 0.1f, 1.0f);
+
+            add_f32_t(p + "ple_key.weight", {H, HC_DIM}, 0.5f);
+            add_f32_t(p + "ple_value.weight", {H, H}, 0.5f);
+            add_f32_t(p + "ple_norm_key.weight", {H}, 0.1f, 1.0f);
+            add_f32_t(p + "ple_norm_query.weight", {H}, 0.1f, 1.0f);
+            add_f32_t(p + "ple_norm_conv.weight", {H}, 0.1f, 1.0f);
+            add_f32_t(p + "ple_conv1d.weight", {4, HC_DIM}, 0.5f);
+        }
+
+        add_f32_t(p + "ffn_gate_inp.weight", {H, E}, 1.0f);
+        add_f32_t(p + "ffn_gate_exps.weight", {H, MI, E}, 0.5f);
+        add_f32_t(p + "ffn_up_exps.weight", {H, MI, E}, 0.5f);
+        add_f32_t(p + "ffn_down_exps.weight", {MI, H, E}, 0.5f);
+        add_f32_t(p + "ffn_gate_inp_shexp.weight", {H}, 0.5f);
+        add_f32_t(p + "ffn_gate_shexp.weight", {H, SI}, 0.5f);
+        add_f32_t(p + "ffn_up_shexp.weight", {H, SI}, 0.5f);
+        add_f32_t(p + "ffn_down_shexp.weight", {SI, H}, 0.5f);
+    }
+
+    FILE * fp = std::fopen(path.c_str(), "wb");
+    assert(fp != nullptr);
+    auto wu32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, fp); };
+    auto wu64 = [&](uint64_t v) { std::fwrite(&v, 8, 1, fp); };
+    auto wstr = [&](const std::string & s) { wu64(s.size()); std::fwrite(s.data(), 1, s.size(), fp); };
+
+    std::fwrite("GGUF", 1, 4, fp);
+    wu32(3); // version 3
+    wu64(tensors.size());
+    wu64(kvs.size());
+    for (const auto & kv : kvs) {
+        wstr(kv.key);
+        wu32(kv.vtype);
+        if (kv.vtype == 4) wu32(kv.u32);
+        else if (kv.vtype == 6) std::fwrite(&kv.f32, 4, 1, fp);
+        else if (kv.vtype == 8) wstr(kv.str);
+        else if (kv.vtype == 9) {
+            wu32(kv.arr_elem_type);
+            if (kv.arr_elem_type == 7) {
+                wu64(kv.arr_b.size());
+                std::fwrite(kv.arr_b.data(), 1, kv.arr_b.size(), fp);
+            } else if (kv.arr_elem_type == 8) {
+                wu64(kv.arr_str.size());
+                for (const auto & item : kv.arr_str) wstr(item);
+            } else {
+                wu64(kv.arr_i32.size());
+                std::fwrite(kv.arr_i32.data(), 4, kv.arr_i32.size(), fp);
+            }
+        }
+    }
+    uint64_t off = 0;
+    for (const auto & te : tensors) {
+        wstr(te.name);
+        wu32(static_cast<uint32_t>(te.dims.size()));
+        for (auto d : te.dims) wu64(d);
+        wu32(te.type);
+        wu64(off);
+        off = (off + te.bytes.size() + 31ull) & ~31ull;
+    }
+    long cur = std::ftell(fp);
+    long aligned = (cur + 31L) & ~31L;
+    for (long i = cur; i < aligned; ++i) std::fputc(0, fp);
+    for (const auto & te : tensors) {
+        std::fwrite(te.bytes.data(), 1, te.bytes.size(), fp);
+        size_t pad = ((te.bytes.size() + 31ull) & ~31ull) - te.bytes.size();
+        for (size_t i = 0; i < pad; ++i) std::fputc(0, fp);
+    }
+    std::fclose(fp);
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--write-qwen4-fixture") == 0) {
+        write_synthetic_qwen4exp_gguf(argv[2]);
+        return 0;
+    }
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
 
@@ -832,6 +1071,372 @@ int main() {
             std::fprintf(stderr, "BPE minicpm5 3-digit check failed: size=%zu first=%d\n", ids_m5.size(), ids_m5.empty() ? -1 : ids_m5[0]);
             return 1;
         }
+    }
+
+    // Test Qwen4 prefix slots with DeltaNet, PLE, K8V4, DFlash2 and SuffixV5.
+    {
+        char dir[] = "/tmp/qc_test_q4exp.XXXXXX";
+        assert(::mkdtemp(dir));
+        const std::string gguf_path = std::string(dir) + "/model.gguf";
+        const std::string slot_path = std::string(dir) + "/prefix.slot";
+        write_synthetic_qwen4exp_gguf(gguf_path);
+        qc::GgufFile gguf;
+        gguf.open(gguf_path);
+        qc::ThreadPool pool(2);
+        qc::EngineOptions opts;
+        opts.max_ctx = 64;
+        opts.kv_k8v4 = true;
+        opts.ple_cache_mib = 16;
+
+        qc::Qwen4ExpEngine eng_a(gguf, pool, opts);
+        assert(eng_a.packed_output_weight() && eng_a.packed_output_weight()->n_rows == eng_a.config().n_vocab);
+        eng_a.apply_hugepage_advice(true); // silent fallback check
+        qc::Qwen4Dflash2Drafter df2_a;
+        df2_a.init_ring_for_test(2, 2, 16);
+        qc::SuffixDrafterV5 suf_a;
+        eng_a.attach_spec_drafters(&df2_a, &suf_a);
+
+        // Prefix containing a repeating 4-gram so SuffixDrafterV5 has active hash entries
+        std::vector<int32_t> prefix = {4, 5, 6, 7, 8, 9, 10, 4, 5, 6, 7};
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            eng_a.step(prefix[i], i + 1 == prefix.size());
+            df2_a.set_ring_entry_for_test(0, static_cast<int>(i), static_cast<int>(i), 0.25f * (i + 1), -0.5f * (i + 1));
+            df2_a.set_ring_entry_for_test(1, static_cast<int>(i), static_cast<int>(i), 0.75f * (i + 1),  0.125f * (i + 1));
+        }
+        suf_a.sync(eng_a.tok_history());
+        eng_a.note_suffix_accept(4);
+
+        qc::Qwen4ExpEngine::Qwen4SlotSnapshot mem_snap;
+        assert(eng_a.save_slot_mem(mem_snap, prefix));
+        assert(eng_a.save_slot(slot_path, prefix));
+
+        // Verify O(1) header peek & automatic prefix hash match
+        qc::Qwen4ExpEngine::Qwen4SlotHeader peek {};
+        assert(qc::Qwen4ExpEngine::peek_slot_header(slot_path, peek));
+        assert(peek.prefix_hash == qc::Qwen4ExpEngine::hash_token_prefix(prefix));
+        assert(peek.pos == prefix.size());
+
+        // Continue uninterrupted Engine A for 4 greedy steps
+        std::vector<int32_t> ref_toks;
+        std::vector<std::vector<float>> ref_logits;
+        int32_t next_a = eng_a.argmax_logit();
+        ref_toks.push_back(next_a);
+        ref_logits.push_back(eng_a.logits());
+        for (int s = 0; s < 4; ++s) {
+            eng_a.step(next_a, true);
+            next_a = eng_a.argmax_logit();
+            ref_toks.push_back(next_a);
+            ref_logits.push_back(eng_a.logits());
+        }
+
+        // Restore Engine B from disk slot & verify 100% bit-exact T=0 output + DFlash2 ring KV + SuffixV5 state
+        qc::Qwen4ExpEngine eng_b(gguf, pool, opts);
+        qc::Qwen4Dflash2Drafter df2_b;
+        df2_b.init_ring_for_test(2, 2, 16);
+        qc::SuffixDrafterV5 suf_b;
+        eng_b.attach_spec_drafters(&df2_b, &suf_b);
+        std::vector<int32_t> restored_toks;
+        assert(eng_b.restore_slot(slot_path, restored_toks));
+        assert(restored_toks == prefix);
+        assert(eng_b.pos() == static_cast<int>(prefix.size()));
+        assert(df2_b.ring_hi() == df2_a.ring_hi());
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            assert(df2_b.ring_pos()[i] == df2_a.ring_pos()[i]);
+            assert(df2_b.get_ring_k_for_test(0, static_cast<int>(i)) == df2_a.get_ring_k_for_test(0, static_cast<int>(i)));
+            assert(df2_b.get_ring_v_for_test(1, static_cast<int>(i)) == df2_a.get_ring_v_for_test(1, static_cast<int>(i)));
+        }
+        // SuffixDrafterV5 restored from slot must immediately propose the continuation {9, 10} for last_tok=8!
+        int32_t suf_draft[8] = {};
+        int suf_mlen = 0;
+        int suf_n = suf_b.propose(eng_b.tok_history(), 8, 8, suf_draft, &suf_mlen, 3);
+        assert(suf_mlen >= 4 && suf_n >= 2 && suf_draft[0] == 9 && suf_draft[1] == 10);
+
+        int32_t next_b = eng_b.argmax_logit();
+        assert(next_b == ref_toks[0]);
+        assert(std::memcmp(eng_b.logits().data(), ref_logits[0].data(), ref_logits[0].size() * sizeof(float)) == 0);
+        for (int s = 0; s < 4; ++s) {
+            eng_b.step(next_b, true);
+            next_b = eng_b.argmax_logit();
+            assert(next_b == ref_toks[s + 1]);
+            assert(std::memcmp(eng_b.logits().data(), ref_logits[s + 1].data(), ref_logits[s + 1].size() * sizeof(float)) == 0);
+        }
+
+        // Restore Engine C from in-memory snapshot & verify 100% bit-exact parity
+        qc::Qwen4ExpEngine eng_c(gguf, pool, opts);
+        std::vector<int32_t> mem_toks;
+        eng_c.begin_spec_verify(2);
+        assert(eng_c.restore_slot_mem(mem_snap, mem_toks));
+        assert(mem_toks == prefix);
+        assert(std::memcmp(eng_c.logits().data(), ref_logits[0].data(), ref_logits[0].size() * sizeof(float)) == 0);
+        eng_c.step(eng_c.argmax_logit(), true);
+        assert(std::memcmp(eng_c.logits().data(), ref_logits[1].data(), ref_logits[1].size() * sizeof(float)) == 0);
+
+        // Malformed or unrelated slots leave the current engine and attached drafter intact.
+        const int pos_b = eng_b.pos();
+        const auto logits_b = eng_b.logits();
+        const auto saved_bytes = [&] {
+            std::ifstream in(slot_path, std::ios::binary);
+            return std::vector<char>(std::istreambuf_iterator<char>(in), {});
+        }();
+        assert(saved_bytes.size() > sizeof(peek));
+        auto write_slot = [&](const std::vector<char> & bytes) {
+            std::ofstream out(slot_path, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            assert(out.good());
+        };
+        auto reject_disk = [&] {
+            assert(!eng_b.restore_slot(slot_path, restored_toks));
+            assert(restored_toks == prefix && eng_b.pos() == pos_b && eng_b.logits() == logits_b);
+            assert(df2_b.ring_hi() == df2_a.ring_hi());
+        };
+        for (auto member : {&qc::Qwen4ExpEngine::Qwen4SlotHeader::n_head_kv,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::n_head_dim,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::ssm_conv_k,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::ssm_d_state,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::ssm_n_group,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::ssm_dt_rank,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::n_tokens,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::tok_hist_len,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::ple_conv_len,
+                            &qc::Qwen4ExpEngine::Qwen4SlotHeader::df2_tap_len}) {
+            auto bad = saved_bytes;
+            auto header = peek;
+            header.*member += 1;
+            std::memcpy(bad.data(), &header, sizeof(header));
+            write_slot(bad);
+            reject_disk();
+        }
+        write_slot(std::vector<char>(saved_bytes.begin(), saved_bytes.end() - 1));
+        reject_disk();
+        auto extra = saved_bytes;
+        extra.push_back('x');
+        write_slot(extra);
+        reject_disk();
+        write_slot(saved_bytes);
+        auto other_prefix = prefix;
+        other_prefix[0] = 14;
+        assert(!eng_b.restore_slot(slot_path, restored_toks, &other_prefix));
+        assert(eng_b.pos() == pos_b && eng_b.logits() == logits_b);
+
+        auto legacy_bytes = saved_bytes;
+        auto legacy_header = peek;
+        std::memcpy(legacy_header.magic, "Q4SLOT01", 8);
+        legacy_header.version = 1;
+        legacy_header.flags &= ~(1u << 6);
+        legacy_header.model_sig = eng_b.model_signature();
+        legacy_header.df2_sig = 0;
+        std::memcpy(legacy_bytes.data(), &legacy_header, sizeof(legacy_header));
+        write_slot(legacy_bytes);
+        assert(eng_b.restore_slot(slot_path, restored_toks));
+        assert(restored_toks == prefix && eng_b.logits() == ref_logits[0]);
+        assert(df2_b.ring_hi() == df2_a.ring_hi());
+
+        assert(eng_b.restore_slot_mem(mem_snap, restored_toks));
+        const int32_t tail_token = ref_toks[0];
+        eng_b.step(tail_token, false);
+        const auto extended_prefix = eng_b.tok_history();
+        assert(eng_b.save_slot(slot_path, extended_prefix));
+        assert(eng_b.restore_slot(slot_path, restored_toks));
+        assert(restored_toks == extended_prefix && eng_b.logits() == ref_logits[1]);
+
+        assert(eng_b.restore_slot_mem(mem_snap, restored_toks));
+        const auto restored_logits = eng_b.logits();
+        auto reject_memory = [&](const qc::Qwen4ExpEngine::Qwen4SlotSnapshot & bad) {
+            assert(!eng_b.restore_slot_mem(bad, restored_toks));
+            assert(restored_toks == prefix && eng_b.pos() == static_cast<int>(prefix.size()) &&
+                   eng_b.logits() == restored_logits);
+            assert(df2_b.ring_hi() == df2_a.ring_hi());
+        };
+        auto bad_snap = mem_snap;
+        bad_snap.ssm_state[0].pop_back();
+        reject_memory(bad_snap);
+        bad_snap = mem_snap;
+        bad_snap.kv_v4[0].pop_back();
+        reject_memory(bad_snap);
+        bad_snap = mem_snap;
+        bad_snap.df2_state.vring_bytes.pop_back();
+        reject_memory(bad_snap);
+        bad_snap = mem_snap;
+        bad_snap.tok_history[0] = 21;
+        reject_memory(bad_snap);
+
+        // Saving without a drafter and restoring over a nonempty DFlash2 ring clears old KV tags.
+        eng_a.attach_spec_drafters(nullptr, &suf_a);
+        assert(eng_a.restore_slot_mem(mem_snap, mem_toks));
+        qc::Qwen4ExpEngine::Qwen4SlotSnapshot without_drafter;
+        assert(eng_a.save_slot_mem(without_drafter, prefix));
+        assert(eng_a.save_slot(slot_path, prefix));
+        assert(eng_b.restore_slot(slot_path, restored_toks));
+        assert(df2_b.ring_hi() == 0 && df2_b.ring_pos()[0] == -1);
+        df2_b.set_ring_entry_for_test(0, 0, 0, 0.25f, 0.5f);
+        assert(eng_b.restore_slot_mem(without_drafter, restored_toks));
+        assert(df2_b.ring_hi() == 0 && df2_b.ring_pos()[0] == -1);
+        df2_b.set_ring_entry_for_test(0, 0, 0, 0.25f, 0.5f);
+        eng_b.reset_state();
+        assert(df2_b.ring_hi() == 0 && eng_b.suffix_last_acc() == 0);
+
+        // A tree's last evaluated node may be rejected. Persist the selected row's output.
+        eng_c.set_df2_taps({0, 1});
+        const int32_t tree_tokens[] = {13, 14, 15};
+        const int parents[] = {-1, 0, 0};
+        eng_c.begin_spec_verify_tree(3, parents);
+        eng_c.step_batch(tree_tokens, 3, 0);
+        const auto committed_logits = eng_c.batch_logits()[1];
+        const auto committed_hidden = eng_c.batch_hidden()[1];
+        const size_t tap_width = eng_c.last_tap().size();
+        const std::vector<float> committed_taps(eng_c.batch_taps().begin() + tap_width,
+                                                eng_c.batch_taps().begin() + 2 * tap_width);
+        const int selected[] = {0, 1};
+        eng_c.commit_spec_verify_path(selected, 2);
+        const auto committed_tokens = eng_c.tok_history();
+        assert(eng_c.save_slot(slot_path, committed_tokens));
+        eng_b.set_df2_taps({0, 1});
+        assert(eng_b.restore_slot(slot_path, restored_toks));
+        assert(restored_toks == committed_tokens && eng_b.logits() == committed_logits);
+        assert(eng_b.last_hidden() == committed_hidden && eng_b.last_tap() == committed_taps);
+
+        // Test --ple-cache-mb expanded 4-way LFU hot cache vs direct pread (0 MiB): 100% bit-exact!
+        qc::EngineOptions opts_nocache = opts;
+        opts_nocache.ple_cache_mib = 0;
+        qc::Qwen4ExpEngine eng_direct(gguf, pool, opts_nocache);
+        qc::Qwen4ExpEngine eng_cached(gguf, pool, opts);
+        eng_cached.reset_ple_cache(256); // 256 MiB 4-way set-associative hot table
+        std::vector<int32_t> ple_seq = {1, 2, 3, 4, 1, 2, 3, 4, 5, 1, 2, 3};
+        for (int32_t tok : ple_seq) {
+            eng_direct.step(tok, true);
+            eng_cached.step(tok, true);
+            assert(std::memcmp(eng_direct.logits().data(), eng_cached.logits().data(),
+                               eng_direct.logits().size() * sizeof(float)) == 0);
+        }
+        assert(eng_cached.ple_cache_hits() > 0);
+
+        // Verify --router-fp16 toggle runs cleanly on engine
+        assert(!eng_cached.router_fp16());
+        eng_cached.set_router_fp16(true);
+        assert(eng_cached.router_fp16());
+        assert(!eng_cached.restore_slot(slot_path, restored_toks));
+        eng_cached.step(7, true);
+        eng_cached.set_router_fp16(false);
+        assert(!eng_cached.router_fp16());
+
+        std::remove(slot_path.c_str());
+        std::remove(gguf_path.c_str());
+        ::rmdir(dir);
+        std::puts("[test] Qwen4 disk and memory prefix slots, validation, drafter reset, tree state, and PLE LFU parity passed");
+    }
+
+    // Test --router-fp16 Top-8 routing agreement >= 99.9% (E=128, H=2048, 2000 tokens)
+    {
+        constexpr int E = 128, H = 2048, K = 8, N_TOKS = 2000;
+        std::mt19937 rrng(2026);
+        std::normal_distribution<float> ndist(0.0f, 1.0f);
+        std::vector<float> w_f32(static_cast<size_t>(E) * H);
+        std::vector<uint16_t> w_f16(static_cast<size_t>(E) * H);
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            w_f32[i] = ndist(rrng) * 0.05f;
+            w_f16[i] = qc::fp32_to_fp16(w_f32[i]);
+        }
+        std::vector<float> x_tok(H), l_f32(E), l_f16(E);
+        int matched_slots = 0;
+        const int total_slots = N_TOKS * K;
+        for (int t = 0; t < N_TOKS; ++t) {
+            for (int i = 0; i < H; ++i) x_tok[i] = ndist(rrng);
+            qc::matvec_rows(qc::TensorType::F32, reinterpret_cast<const uint8_t *>(w_f32.data()),
+                            static_cast<size_t>(H) * sizeof(float), H, 0, E, x_tok.data(), nullptr, nullptr, l_f32.data());
+            qc::matvec_f16_f32(w_f16.data(), H, 0, E, x_tok.data(), l_f16.data());
+            int top_ref[K], top_got[K];
+            auto pick_topk = [&](std::vector<float> v, int * out_idx) {
+                for (int k = 0; k < K; ++k) {
+                    int best = 0; float bv = -1e30f;
+                    for (int e = 0; e < E; ++e) if (v[e] > bv) { bv = v[e]; best = e; }
+                    out_idx[k] = best;
+                    v[best] = -1e30f;
+                }
+            };
+            pick_topk(l_f32, top_ref);
+            pick_topk(l_f16, top_got);
+            for (int k = 0; k < K; ++k) {
+                for (int j = 0; j < K; ++j) {
+                    if (top_got[k] == top_ref[j]) { ++matched_slots; break; }
+                }
+            }
+        }
+        const double agree = 100.0 * matched_slots / total_slots;
+        std::printf("[test] router-fp16 Top-8 routing agreement: %.3f%% (%d/%d)\n", agree, matched_slots, total_slots);
+        assert(agree >= 99.9);
+    }
+
+    // Test DFlash2 special tokens, packed draft head tiles, suffix bypass and prefetch parity.
+    {
+        int hot_n = 0, sp0 = 0, sp1 = 0;
+        // Default 131072 preserves [248040..248076] inclusive
+        qc::Qwen4Dflash2Drafter::resolve_draft_vocab_ranges(248320, 131072, hot_n, sp0, sp1);
+        assert(hot_n == 131072 && sp0 == 248040 && sp1 == 248077);
+        // Custom 32768 still preserves [248040..248076] inclusive
+        qc::Qwen4Dflash2Drafter::resolve_draft_vocab_ranges(248320, 32768, hot_n, sp0, sp1);
+        assert(hot_n == 32768 && sp0 == 248040 && sp1 == 248077);
+        // Partial overlap at 248050 covers [0..248050) + [248050..248077) with zero duplicates
+        qc::Qwen4Dflash2Drafter::resolve_draft_vocab_ranges(248320, 248050, hot_n, sp0, sp1);
+        assert(hot_n == 248050 && sp0 == 248050 && sp1 == 248077);
+        // Full vocab (0 or >= vocab) needs no extra special tile
+        qc::Qwen4Dflash2Drafter::resolve_draft_vocab_ranges(248320, 0, hot_n, sp0, sp1);
+        assert(hot_n == 248320 && sp0 == 248320 && sp1 == 248320);
+
+        // SuffixV5 -> DFlash2 cascade gate
+        assert(!qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(5, 5, 0)); // 0 disables bypass
+        assert(!qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(2, 4, 3)); // draft_len < 3
+        assert(!qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(4, 2, 3)); // match_len < 3
+        assert( qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(3, 3, 3)); // exact threshold hit
+        assert( qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(8, 6, 3)); // strong hit
+
+        // matvec_packed_q4_0_pre_batch_tile parity across aligned & unaligned row slices + streaming prefetch toggle
+        constexpr int RT = 20, CT = 256, NBT = CT / 32;
+        std::vector<qc::BlockQ4_0> raw_w(RT * NBT);
+        for (int r = 0; r < RT; ++r) {
+            float row[CT];
+            for (int i = 0; i < CT; ++i) row[i] = dist(rng);
+            qc::quantize_q4_0(row, raw_w.data() + r * NBT, CT);
+        }
+        qc::TensorInfo ti_t;
+        ti_t.ne[0] = CT; ti_t.ne[1] = RT; ti_t.type = qc::TensorType::Q4_0;
+        ti_t.data = reinterpret_cast<const uint8_t *>(raw_w.data());
+        qc::PackedQ4_0 pk_t;
+        pk_t.allocate(RT, CT, 32);
+        for (int r = 0; r < RT; r += 4) pk_t.pack_row_group(ti_t, r);
+
+        float xt[3][CT];
+        qc::BlockQ8_0 xq_t[3][NBT];
+        qc::PreQ8_0_32 xpre_t[3][NBT];
+        const qc::BlockQ8_0 * q8p[3];
+        const qc::PreQ8_0_32 * pre_p[3];
+        for (int b = 0; b < 3; ++b) {
+            for (int i = 0; i < CT; ++i) xt[b][i] = dist(rng);
+            qc::quantize_q8_0(xt[b], xq_t[b], CT);
+            qc::prepare_q8_0_32(xq_t[b], xpre_t[b], CT);
+            q8p[b] = xq_t[b];
+            pre_p[b] = xpre_t[b];
+        }
+        const bool initial_prefetch = qc::streaming_weight_prefetch_enabled();
+        for (bool strm : {true, false}) {
+            qc::set_streaming_weight_prefetch(strm);
+            assert(qc::streaming_weight_prefetch_enabled() == strm);
+            for (auto [r0, r1] : std::vector<std::pair<int, int>>{{0, 12}, {4, 17}, {5, 19}}) {
+                const int cnt = r1 - r0;
+                float out_pk[3][20] = {}, out_ref[3][20] = {};
+                float * d_pk[3] = {out_pk[0], out_pk[1], out_pk[2]};
+                float * d_ref[3] = {out_ref[0], out_ref[1], out_ref[2]};
+                qc::matvec_packed_q4_0_pre_batch_tile(pk_t, r0, r1, pre_p, 3, d_pk);
+                qc::matvec_rows_pre32_batch(qc::TensorType::Q4_0, ti_t.data + static_cast<size_t>(r0) * ti_t.row_bytes(),
+                                            ti_t.row_bytes(), CT, 0, cnt, pre_p, q8p, 3, d_ref);
+                for (int b = 0; b < 3; ++b) {
+                    for (int j = 0; j < cnt; ++j) {
+                        assert(near(out_pk[b][j], out_ref[b][j], 1e-4f));
+                    }
+                }
+            }
+        }
+        qc::set_streaming_weight_prefetch(initial_prefetch);
+        std::puts("[test] DFlash2 special tokens, suffix bypass, packed Q4_0 tiles, and streaming prefetch parity passed");
     }
 
     std::printf("ALL QUANTA_CORE KERNEL & PARSER UNIT TESTS PASSED!\n");
