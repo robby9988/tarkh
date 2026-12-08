@@ -3,6 +3,7 @@
 #include "http_server.hpp"
 #include "kernels.hpp"
 #include "kv_store.hpp"
+#include "qwen4_phase_sampler.hpp"
 #include "qwen4exp.hpp"
 #include "speculate.hpp"
 
@@ -72,7 +73,15 @@ static void write_synthetic_qwen4exp_gguf(const std::string & path) {
     vocab.vtype = 9;
     vocab.arr_elem_type = 8;
     for (int i = 0; i < V; ++i) vocab.arr_str.emplace_back(1, static_cast<char>('!' + i));
+    vocab.arr_str[55] = "<|im_start|>";
+    vocab.arr_str[56] = "<|im_end|>";
+    vocab.arr_str[57] = "<think>";
+    vocab.arr_str[58] = "</think>";
+    vocab.arr_str[59] = "\xc4\x8a"; // GPT-2 byte encoding of newline
     kvs.push_back(std::move(vocab));
+    std::vector<int32_t> token_types(V, 1);
+    for (int id : {55, 56, 57, 58}) token_types[id] = 3;
+    add_arr_i32("tokenizer.ggml.token_type", std::move(token_types));
     add_str("tokenizer.ggml.pre", "qwen4");
     add_u32("tokenizer.ggml.eos_token_id", 63);
     add_u32("qwen4exp.block_count", L);
@@ -1318,6 +1327,72 @@ int main(int argc, char ** argv) {
         eng_cached.step(7, true);
         eng_cached.set_router_fp16(false);
         assert(!eng_cached.router_fp16());
+
+        qc::EngineOptions phase_opts = opts;
+        phase_opts.moe_k_min = 1;
+        phase_opts.moe_drop_thresh = 0.01f;
+        qc::Qwen4ExpEngine legacy(gguf, pool, phase_opts);
+        qc::Qwen4ExpEngine wired(gguf, pool, phase_opts);
+        const auto prefill_both = [&] {
+            for (auto * engine : {&legacy, &wired}) {
+                engine->reset_state();
+                const int n = static_cast<int>(prefix.size());
+                engine->step_batch(prefix.data(), n, n - 1);
+            }
+        };
+        prefill_both();
+        {
+            qc::PhaseSamplerConfig cfg{.enabled = false};
+            qc::Qwen4PhaseSampler sampler(wired, cfg, qc::GenPhase::IN_THINK);
+            for (int step = 0; step < 8; ++step) {
+                const int32_t id = sampler.sample(wired.logits());
+                assert(id == legacy.argmax_logit() && sampler.can_accept_draft());
+                assert(std::memcmp(wired.logits().data(), legacy.logits().data(),
+                                   wired.logits().size() * sizeof(float)) == 0);
+                assert(sampler.limit_spec_k(16) == 16);
+                assert(!sampler.apply_moe_threshold() && wired.moe_drop_thresh() == phase_opts.moe_drop_thresh);
+                legacy.step(id, true);
+                wired.step(id, true);
+            }
+        }
+        std::puts("[test] Qwen4 phase sampler disabled: 8 greedy tokens and logits bit-exact");
+
+        prefill_both();
+        {
+            qc::BpeTokenizer tok;
+            tok.load(gguf);
+            qc::PhaseSamplerConfig cfg;
+            qc::bind_qwen4_phase_tokens(cfg, tok);
+            assert(cfg.think_start_id == 57 && cfg.think_end_id == 58 && cfg.newline_id == 59);
+            cfg.think_budget_tokens = 2;
+            cfg.moe_thresh_think_low = 0.51f; // Ensure pruning is observable with the two-expert fixture.
+            qc::Qwen4PhaseSampler sampler(wired, cfg, qc::GenPhase::PRE_THINK);
+            std::vector<float> logits(wired.config().n_vocab, -100.0f);
+            logits[cfg.think_start_id] = 100.0f;
+            assert(sampler.sample(logits) == cfg.think_start_id && !sampler.can_accept_draft());
+            assert(sampler.limit_spec_k(16) == cfg.spec_k_max);
+            assert(sampler.apply_moe_threshold() && wired.moe_drop_thresh() == cfg.moe_thresh_think_low);
+            wired.step(cfg.think_start_id, true);
+            legacy.step(cfg.think_start_id, true);
+            assert(wired.logits() != legacy.logits());
+
+            logits[cfg.think_start_id] = -100.0f;
+            logits[4] = 100.0f;
+            assert(sampler.sample(logits) == 4 && sampler.can_accept_draft());
+            sampler.observe_suffix_match(cfg.suffix_loop_mlen);
+            assert(sampler.limit_spec_k(16) == cfg.spec_k_min);
+            assert(sampler.apply_moe_threshold() && wired.moe_drop_thresh() == cfg.moe_thresh_full);
+            assert(sampler.sample(logits) == 4 && sampler.limit_spec_k(16) == 0);
+            for (int32_t forced : {cfg.newline_id, cfg.think_end_id, cfg.newline_id}) {
+                assert(sampler.sample(logits) == forced && !sampler.can_accept_draft());
+                assert(sampler.limit_spec_k(16) == 0);
+            }
+            assert(sampler.sample(logits) == 4 && sampler.can_accept_draft());
+            assert(sampler.limit_spec_k(16) == cfg.spec_k_max);
+            assert(sampler.apply_moe_threshold() && wired.moe_drop_thresh() == cfg.moe_thresh_full);
+        }
+        assert(wired.moe_drop_thresh() == phase_opts.moe_drop_thresh);
+        std::puts("[test] Qwen4 phase sampler enabled: MoE routing, suffix cap, forced close, and answer transition passed");
 
         std::remove(slot_path.c_str());
         std::remove(gguf_path.c_str());

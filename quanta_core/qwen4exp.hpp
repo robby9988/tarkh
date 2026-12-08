@@ -759,6 +759,8 @@ public:
     uint64_t ple_cache_misses() const { return ple_cache_.misses_; }
     size_t ple_cache_capacity_rows() const { return ple_cache_.sets.size() * PleRowCache::kWays; }
     const std::vector<float> & logits() const { return logits_; }
+    float moe_drop_thresh() const noexcept { return opts_.moe_drop_thresh; }
+    void set_moe_drop_thresh(float t) noexcept { opts_.moe_drop_thresh = t; }
     const std::vector<float> & last_hidden() const { return last_hidden_; }
     const std::vector<float> & last_res_hc() const { return res_hc_; }
     const std::vector<std::vector<float>> & batch_logits() const { return batch_logits_; }

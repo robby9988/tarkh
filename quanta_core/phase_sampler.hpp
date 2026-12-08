@@ -217,8 +217,8 @@ public:
         }
     }
 
-    // Pure read-only evaluation of entropy & tri-control decision (zero heap alloc)
-    StepDecision evaluate(const float * logits, int vocab_size) const noexcept {
+    // Reuse the last draw's entropy after advancing the phase or observing a suffix match.
+    StepDecision control(float norm_entropy) const noexcept {
         StepDecision dec;
         dec.phase = phase_;
 
@@ -248,11 +248,16 @@ public:
             return dec;
         }
 
+        fill_control_decision(dec, norm_entropy);
+        return dec;
+    }
+
+    // Pure read-only evaluation of entropy & tri-control decision (zero heap alloc)
+    StepDecision evaluate(const float * logits, int vocab_size) const noexcept {
+        if (is_greedy_mode() || close_idx_ < close_len_) return control(0.0f);
         std::array<LogitItem, kTopK> topk;
         const int k_n = extract_topk(logits, vocab_size, topk, /*apply_penalties=*/false);
-        const float h_norm = compute_norm_entropy(topk, k_n);
-        fill_control_decision(dec, h_norm);
-        return dec;
+        return control(compute_norm_entropy(topk, k_n));
     }
 
     StepDecision evaluate(const std::vector<float> & logits) const noexcept {
@@ -273,9 +278,7 @@ public:
         if (is_greedy_mode()) {
             const int32_t best = static_cast<int32_t>(
                 std::max_element(logits, logits + vocab_size) - logits);
-            if (out_decision) {
-                *out_decision = evaluate(logits, vocab_size);
-            }
+            if (out_decision) *out_decision = control(0.0f);
             if (auto_advance) on_token(best);
             return best;
         }
@@ -283,18 +286,7 @@ public:
         // Smooth force-close injection (\n -> </think> -> \n): skip speculative drafting
         if (close_idx_ < close_len_) {
             const int32_t forced = close_queue_[close_idx_];
-            if (out_decision) {
-                StepDecision dec;
-                dec.phase                  = phase_;
-                dec.force_close_think      = true;
-                dec.forced_token           = forced;
-                dec.effective_temp         = 0.0f;
-                dec.recommended_spec_k     = 0;
-                dec.recommended_moe_thresh = cfg_.moe_thresh_full;
-                dec.kept_after_min_p       = 1;
-                dec.kept_after_top_p       = 1;
-                *out_decision = dec;
-            }
+            if (out_decision) *out_decision = control(0.0f);
             if (auto_advance) {
                 ++close_idx_;
                 on_token(forced);
@@ -559,15 +551,13 @@ private:
     }
 
     void arm_force_close() noexcept {
-        if (close_idx_ < close_len_) return;  // Already armed
+        if (close_idx_ < close_len_ || cfg_.think_end_id < 0) return;
         close_len_ = 0;
         close_idx_ = 0;
         if (cfg_.newline_id >= 0 && last_token_ != cfg_.newline_id) {
             close_queue_[close_len_++] = cfg_.newline_id;
         }
-        if (cfg_.think_end_id >= 0) {
-            close_queue_[close_len_++] = cfg_.think_end_id;
-        }
+        close_queue_[close_len_++] = cfg_.think_end_id;
         if (cfg_.newline_id >= 0) {
             close_queue_[close_len_++] = cfg_.newline_id;
         }
