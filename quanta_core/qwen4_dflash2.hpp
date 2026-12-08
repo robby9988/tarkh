@@ -69,13 +69,15 @@ public:
 
     bool load(const std::string & path, const TensorInfo * tok_embd, const TensorInfo * output_w,
               ThreadPool & pool, int draft_vocab = 131072,
-              std::function<void(int32_t, float *)> read_embd = {}) {
+              std::function<void(int32_t, float *)> read_embd = {},
+              const PackedQ4_0 * packed_output = nullptr) {
         unload();
         if (!tok_embd || !output_w) return false;
         pool_ = &pool;
         tok_embd_ = tok_embd;
         output_w_ = output_w;
         read_embd_ = std::move(read_embd);
+        packed_output_ = packed_output;
 
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) {
@@ -184,7 +186,7 @@ public:
         draft_vocab_ = (draft_vocab > 0 && draft_vocab < vocab_) ? draft_vocab : vocab_;
 
         // Bind all active Q4_0 dense matrices: Zero-RAM attach_external when pre-packed, else pack into RAM + evict file cache!
-        pool_->begin_active();
+        begin_cpu_inference(*pool_);
         const size_t ps = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
         auto pack_mat = [&](const std::string & name, PackedQ4_0 & dst) -> bool {
             auto it = tensors_.find(name);
@@ -296,6 +298,7 @@ public:
             vring_[l].assign(ring_elems, static_cast<RingElem>(0.0f));
         }
         ring_pos_.assign(kRing, -1);
+        ring_hi_ = 0;
 
         const int B = block_size_;
         const int tap_k = static_cast<int>(taps_.size()) * H_;
@@ -345,6 +348,200 @@ public:
     int max_drafts() const { return std::min(kMaxDrafts, block_size_ - 1); }
     int n_taps() const { return static_cast<int>(taps_.size()); }
     int draft_vocab() const { return draft_vocab_; }
+    void set_packed_output(const PackedQ4_0 * p) { packed_output_ = p; }
+    bool has_packed_output() const {
+        return packed_output_ != nullptr && packed_output_->tiles != nullptr;
+    }
+
+    static constexpr int kSpecialTokStart = 248040;
+    static constexpr int kSpecialTokEndExcl = 248077; // inclusive [248040..248076]
+
+    static inline void resolve_draft_vocab_ranges(int vocab, int req_draft_vocab,
+                                                  int & hot_n, int & sp_start, int & sp_end) {
+        hot_n = (req_draft_vocab > 0 && req_draft_vocab < vocab) ? req_draft_vocab : vocab;
+        sp_start = std::max(hot_n, std::min(vocab, kSpecialTokStart));
+        sp_end = std::min(vocab, kSpecialTokEndExcl);
+        if (sp_end < sp_start) sp_end = sp_start;
+    }
+
+    // Zero-cost SuffixDrafterV5 -> DFlash2 cascade gate (bypass_len == 0 disables bypass)
+    static inline bool should_bypass_with_suffix(int suffix_draft_len, int suffix_match_len, int bypass_len) {
+        return bypass_len > 0 && suffix_draft_len >= bypass_len && suffix_match_len >= bypass_len;
+    }
+
+    // KV ring, position tags and write pointer for Qwen4 prefix persistence.
+    struct StateSnapshot {
+        int32_t L = 0;
+        int32_t NKV = 0;
+        int32_t HD = 0;
+        int32_t ring_cap = kRing;
+        int32_t ring_hi = 0;
+        int32_t elem_bytes = static_cast<int32_t>(sizeof(RingElem));
+        std::vector<int32_t> ring_pos;
+        std::vector<uint8_t> kring_bytes;
+        std::vector<uint8_t> vring_bytes;
+    };
+
+    int ring_hi() const { return ring_hi_; }
+    const std::vector<int> & ring_pos() const { return ring_pos_; }
+
+    uint32_t context_signature() const {
+        uint32_t h = 2166136261u;
+        auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+        mix(static_cast<uint32_t>(mmap_size_));
+        for (int layer : taps_) mix(static_cast<uint32_t>(layer));
+        if (mmap_ptr_) {
+            // Include the pack index and samples of the weights used to populate the ring.
+            const auto * base = static_cast<const uint8_t *>(mmap_ptr_);
+            for (const uint8_t * p = base; p < data_base_; ++p) mix(*p);
+            auto sample = [&](const PackTensor & t) {
+                for (size_t i = 0; i < 16; ++i) mix(t.ptr[(t.bytes - 1) * i / 15]);
+            };
+            sample(tensors_.at("fc.weight"));
+            sample(tensors_.at("hidden_norm.weight"));
+            for (int l = 0; l < L_; ++l) {
+                const std::string prefix = "layers." + std::to_string(l) + ".self_attn.";
+                sample(tensors_.at(prefix + "k_proj.weight"));
+                sample(tensors_.at(prefix + "v_proj.weight"));
+                sample(tensors_.at(prefix + "k_norm.weight"));
+            }
+        }
+        return h ? h : 1u;
+    }
+
+    // Lightweight ring-only initializer for unit tests (without loading a full DF2P weight pack)
+    void init_ring_for_test(int L, int NKV, int HD) {
+        L_ = L; NKV_ = NKV; HD_ = HD;
+        const size_t ring_elems = static_cast<size_t>(NKV_) * kRing * HD_;
+        kring_.resize(L_);
+        vring_.resize(L_);
+        for (int l = 0; l < L_; ++l) {
+            kring_[l].assign(ring_elems, static_cast<RingElem>(0.0f));
+            vring_[l].assign(ring_elems, static_cast<RingElem>(0.0f));
+        }
+        ring_pos_.assign(kRing, -1);
+        ring_hi_ = 0;
+        loaded_ = true;
+    }
+
+    void set_ring_entry_for_test(int l, int slot, int pos_val, float k_val, float v_val) {
+        if (l < 0 || l >= L_ || slot < 0 || slot >= kRing) return;
+        ring_pos_[slot] = pos_val;
+        if (pos_val + 1 > ring_hi_) ring_hi_ = pos_val + 1;
+        const size_t base = static_cast<size_t>(slot) * HD_;
+        if (base < kring_[l].size()) {
+            kring_[l][base] = static_cast<RingElem>(k_val);
+            vring_[l][base] = static_cast<RingElem>(v_val);
+        }
+    }
+
+    float get_ring_k_for_test(int l, int slot) const {
+        return static_cast<float>(kring_[l][static_cast<size_t>(slot) * HD_]);
+    }
+    float get_ring_v_for_test(int l, int slot) const {
+        return static_cast<float>(vring_[l][static_cast<size_t>(slot) * HD_]);
+    }
+
+    bool save_state_mem(StateSnapshot & out) const {
+        if (!loaded_ || kring_.size() != static_cast<size_t>(L_) || vring_.size() != static_cast<size_t>(L_)) {
+            return false;
+        }
+        out.L = L_;
+        out.NKV = NKV_;
+        out.HD = HD_;
+        out.ring_cap = kRing;
+        out.ring_hi = ring_hi_;
+        out.elem_bytes = static_cast<int32_t>(sizeof(RingElem));
+        out.ring_pos.resize(ring_pos_.size());
+        for (size_t i = 0; i < ring_pos_.size(); ++i) out.ring_pos[i] = static_cast<int32_t>(ring_pos_[i]);
+        const size_t layer_bytes = static_cast<size_t>(NKV_) * kRing * HD_ * sizeof(RingElem);
+        out.kring_bytes.resize(static_cast<size_t>(L_) * layer_bytes);
+        out.vring_bytes.resize(static_cast<size_t>(L_) * layer_bytes);
+        for (int l = 0; l < L_; ++l) {
+            std::memcpy(out.kring_bytes.data() + static_cast<size_t>(l) * layer_bytes, kring_[l].data(), layer_bytes);
+            std::memcpy(out.vring_bytes.data() + static_cast<size_t>(l) * layer_bytes, vring_[l].data(), layer_bytes);
+        }
+        return true;
+    }
+
+    bool valid_state_mem(const StateSnapshot & in) const {
+        if (!loaded_ || in.L != L_ || in.NKV != NKV_ || in.HD != HD_ || in.ring_cap != kRing ||
+            in.elem_bytes != static_cast<int32_t>(sizeof(RingElem)) ||
+            !valid_ring_tags(in)) {
+            return false;
+        }
+        const size_t layer_bytes = static_cast<size_t>(NKV_) * kRing * HD_ * sizeof(RingElem);
+        return in.kring_bytes.size() == static_cast<size_t>(L_) * layer_bytes &&
+               in.vring_bytes.size() == static_cast<size_t>(L_) * layer_bytes;
+    }
+
+    bool restore_state_mem(const StateSnapshot & in) {
+        if (!valid_state_mem(in)) return false;
+        const size_t layer_bytes = static_cast<size_t>(NKV_) * kRing * HD_ * sizeof(RingElem);
+        ring_hi_ = in.ring_hi;
+        std::copy(in.ring_pos.begin(), in.ring_pos.end(), ring_pos_.begin());
+        for (int l = 0; l < L_; ++l) {
+            std::memcpy(kring_[l].data(), in.kring_bytes.data() + static_cast<size_t>(l) * layer_bytes, layer_bytes);
+            std::memcpy(vring_[l].data(), in.vring_bytes.data() + static_cast<size_t>(l) * layer_bytes, layer_bytes);
+        }
+        return true;
+    }
+
+    bool save_state_fp(FILE * fp) const {
+        if (!fp || !loaded_) return false;
+        const int32_t meta[6] = {L_, NKV_, HD_, kRing, ring_hi_, static_cast<int32_t>(sizeof(RingElem))};
+        if (std::fwrite(meta, sizeof(int32_t), 6, fp) != 6) return false;
+        std::vector<int32_t> rp(kRing);
+        for (int i = 0; i < kRing; ++i) rp[i] = static_cast<int32_t>(ring_pos_[i]);
+        if (std::fwrite(rp.data(), sizeof(int32_t), kRing, fp) != static_cast<size_t>(kRing)) return false;
+        const size_t layer_elems = static_cast<size_t>(NKV_) * kRing * HD_;
+        for (int l = 0; l < L_; ++l) {
+            if (std::fwrite(kring_[l].data(), sizeof(RingElem), layer_elems, fp) != layer_elems) return false;
+            if (std::fwrite(vring_[l].data(), sizeof(RingElem), layer_elems, fp) != layer_elems) return false;
+        }
+        return true;
+    }
+
+    static bool read_state_fp(FILE * fp, StateSnapshot & out, const Qwen4Dflash2Drafter * target) {
+        int32_t meta[6] = {};
+        if (std::fread(meta, sizeof(int32_t), 6, fp) != 6) return false;
+        out.L = meta[0];
+        out.NKV = meta[1];
+        out.HD = meta[2];
+        out.ring_cap = meta[3];
+        out.ring_hi = meta[4];
+        out.elem_bytes = meta[5];
+        if (out.L <= 0 || out.L > 8 || out.NKV <= 0 || out.HD <= 0 ||
+            out.ring_cap != kRing || (out.elem_bytes != 2 && out.elem_bytes != 4)) return false;
+        if (target && (out.L != target->L_ || out.NKV != target->NKV_ || out.HD != target->HD_ ||
+                       out.elem_bytes != sizeof(RingElem))) return false;
+
+        out.ring_pos.resize(kRing);
+        if (std::fread(out.ring_pos.data(), sizeof(int32_t), kRing, fp) != kRing ||
+            !valid_ring_tags(out)) return false;
+
+        const off_t offset = ::ftello(fp);
+        struct stat st {};
+        if (offset < 0 || ::fstat(::fileno(fp), &st) != 0 || st.st_size < offset) return false;
+        const uint64_t remaining = static_cast<uint64_t>(st.st_size - offset);
+        const uint64_t head_elems = static_cast<uint64_t>(out.NKV) * out.HD;
+        if (head_elems > remaining / (2u * out.L * kRing * out.elem_bytes)) return false;
+        const size_t layer_bytes = static_cast<size_t>(head_elems * kRing * out.elem_bytes);
+        if (!target) return ::fseeko(fp, static_cast<off_t>(2 * out.L * layer_bytes), SEEK_CUR) == 0;
+        out.kring_bytes.resize(static_cast<size_t>(out.L) * layer_bytes);
+        out.vring_bytes.resize(static_cast<size_t>(out.L) * layer_bytes);
+        for (int l = 0; l < out.L; ++l) {
+            const size_t layer_offset = static_cast<size_t>(l) * layer_bytes;
+            if (std::fread(out.kring_bytes.data() + layer_offset, 1, layer_bytes, fp) != layer_bytes ||
+                std::fread(out.vring_bytes.data() + layer_offset, 1, layer_bytes, fp) != layer_bytes) return false;
+        }
+        return true;
+    }
+
+    bool restore_state_fp(FILE * fp) {
+        StateSnapshot snap;
+        return fp && read_state_fp(fp, snap, this) && restore_state_mem(snap);
+    }
 
     // Reversible Zero-RAM in-place TileQ4_0_4r repack/unpack for DF2P packs (all dense q4_0 matrices except *_codebook)
     static int repack_inplace(const std::string & path, bool unpack) {
@@ -459,7 +656,7 @@ public:
         int start = 0;
         if (n_rows > window_) start = n_rows - window_;
 
-        pool_->begin_active();
+        begin_cpu_inference(*pool_);
         for (int off = start; off < n_rows; off += 32) {
             const int B = std::min(32, n_rows - off);
             const float * src = taps + static_cast<size_t>(off) * tap_k;
@@ -528,7 +725,7 @@ public:
         const int q_dim = NH_ * HD_;
         const int kv_dim = NKV_ * HD_;
 
-        pool_->begin_active();
+        begin_cpu_inference(*pool_);
 
         // 1. Embed block [anchor_tok, MASK, MASK, ..., MASK] + input_layernorm(layer 0)
         if (read_embd_) read_embd_(anchor_tok, h_buf_.data());
@@ -660,9 +857,8 @@ public:
 
         pool_->end_active();
 
-        // 4. Candidate Selector sequential walk (rank=256, Q4_0/BF16 codebooks gathered directly from mmap -> ~2.3 KB!)
+        // 4. Candidate Selector sequential walk (rank=256, fused Q4_0/BF16 codebook dot + next-row prefetch!)
         alignas(64) float pred_row[256];
-        alignas(64) float succ_row[256];
         alignas(64) float vp[256];
         int32_t prev = anchor_tok;
         int produced = 0;
@@ -675,21 +871,7 @@ public:
             int bj = 0;
             float bv = -1e30f;
             for (int j = 0; j < kTopK; ++j) {
-                load_cb_row(succ_cb_, toptok[i][j], succ_row);
-                float dot = 0.0f;
-#if defined(__aarch64__)
-                float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0), a3 = vdupq_n_f32(0);
-                for (int d = 0; d < rank_; d += 16) {
-                    a0 = vfmaq_f32(a0, vld1q_f32(succ_row + d +  0), vld1q_f32(vp + d +  0));
-                    a1 = vfmaq_f32(a1, vld1q_f32(succ_row + d +  4), vld1q_f32(vp + d +  4));
-                    a2 = vfmaq_f32(a2, vld1q_f32(succ_row + d +  8), vld1q_f32(vp + d +  8));
-                    a3 = vfmaq_f32(a3, vld1q_f32(succ_row + d + 12), vld1q_f32(vp + d + 12));
-                }
-                dot = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
-#else
-                for (int d = 0; d < rank_; ++d) dot += succ_row[d] * vp[d];
-#endif
-                sc[j] = topval[i][j] + dot;
+                sc[j] = topval[i][j] + score_candidate(toptok[i], j, vp);
                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
             }
             float z = 0.0f;
@@ -721,7 +903,7 @@ public:
         const int kv_dim = NKV_ * HD_;
         const int cap = std::min(max_nodes, SpecTree::kMaxNodes);
 
-        pool_->begin_active();
+        begin_cpu_inference(*pool_);
         if (read_embd_) read_embd_(anchor_tok, h_buf_.data());
         else dequant_row(*tok_embd_, anchor_tok, h_buf_.data());
         for (int b = 1; b < B; ++b) {
@@ -832,7 +1014,6 @@ public:
 
         // Candidate selector helper: returns top-3 (tok, prob) conditioned on (step i, prev_tok)
         alignas(64) float pred_row[256];
-        alignas(64) float succ_row[256];
         alignas(64) float vp[256];
         struct Cand3 { int32_t tok[3]; float prob[3]; int count; };
         auto score_pos = [&](int i, int32_t prev) -> Cand3 {
@@ -842,21 +1023,7 @@ public:
             float sc[kTopK];
             float bv = -1e30f;
             for (int j = 0; j < kTopK; ++j) {
-                load_cb_row(succ_cb_, toptok[i][j], succ_row);
-                float dot = 0.0f;
-#if defined(__aarch64__)
-                float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0), a3 = vdupq_n_f32(0);
-                for (int d = 0; d < rank_; d += 16) {
-                    a0 = vfmaq_f32(a0, vld1q_f32(succ_row + d +  0), vld1q_f32(vp + d +  0));
-                    a1 = vfmaq_f32(a1, vld1q_f32(succ_row + d +  4), vld1q_f32(vp + d +  4));
-                    a2 = vfmaq_f32(a2, vld1q_f32(succ_row + d +  8), vld1q_f32(vp + d +  8));
-                    a3 = vfmaq_f32(a3, vld1q_f32(succ_row + d + 12), vld1q_f32(vp + d + 12));
-                }
-                dot = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
-#else
-                for (int d = 0; d < rank_; ++d) dot += succ_row[d] * vp[d];
-#endif
-                sc[j] = topval[i][j] + dot;
+                sc[j] = topval[i][j] + score_candidate(toptok[i], j, vp);
                 if (sc[j] > bv) bv = sc[j];
             }
             float z = 0.0f, p[kTopK];
@@ -955,6 +1122,15 @@ public:
     }
 
 private:
+    static bool valid_ring_tags(const StateSnapshot & snap) {
+        if (snap.ring_hi < 0 || snap.ring_pos.size() != kRing) return false;
+        for (int slot = 0; slot < kRing; ++slot) {
+            const int pos = snap.ring_pos[slot];
+            if (pos != -1 && (pos < 0 || pos >= snap.ring_hi || pos % kRing != slot)) return false;
+        }
+        return true;
+    }
+
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     using RingElem = __fp16;
 #else
@@ -994,10 +1170,11 @@ private:
     const TensorInfo * tok_embd_ = nullptr;
     const TensorInfo * output_w_ = nullptr;
     std::function<void(int32_t, float *)> read_embd_;
+    const PackedQ4_0 * packed_output_ = nullptr;
 
     int H_ = 2048, L_ = 5, NH_ = 16, NKV_ = 2, HD_ = 128, I_ = 6144;
     int window_ = 2048, block_size_ = 8, group_ = 16, mask_token_ = 248077;
-    int rank_ = 256, top_k_ = 16, vocab_ = 248320, draft_vocab_ = 32768;
+    int rank_ = 256, top_k_ = 16, vocab_ = 248320, draft_vocab_ = 131072;
     float rope_theta_ = 10000000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     std::unordered_map<std::string, PackTensor> tensors_;
@@ -1326,9 +1503,11 @@ private:
         }
 
         // Partition into chunks of 512 rows -> each chunk computes logits in L1 stack [nd][512] and tracks Top-16!
-        const int hot_n = draft_vocab_;
-        const int sp_start = std::max(hot_n, std::min(vocab_, 248040));
-        const int sp_end   = std::min(vocab_, 248076);
+        const bool use_packed_out = (packed_output_ != nullptr && packed_output_->tiles != nullptr &&
+                                     wt == TensorType::Q4_0 && packed_output_->n_rows >= vocab_ &&
+                                     packed_output_->n_cols == k);
+        int hot_n = 0, sp_start = 0, sp_end = 0;
+        resolve_draft_vocab_ranges(vocab_, draft_vocab_, hot_n, sp_start, sp_end);
         constexpr int kTile = 512;
         const int n_tiles = (hot_n + kTile - 1) / kTile + (sp_end > sp_start ? 1 : 0);
 
@@ -1361,16 +1540,19 @@ private:
                     r1 = sp_end;
                 }
                 const int cnt = r1 - r0;
-                // Compute rows [r0..r1) into lbuf[i][0..cnt) by shifting base pointer by r0 * rs!
-                const uint8_t * base_p = output_w_->data + static_cast<size_t>(r0) * rs;
-                if (use_pre32) {
-                    matvec_rows_pre32_batch(wt, base_p, rs, k, 0, cnt, pre32_ptrs_.data(), q8_ptrs_.data(), nd, dsts);
+                if (use_packed_out) {
+                    matvec_packed_q4_0_pre_batch_tile(*packed_output_, r0, r1, pre32_ptrs_.data(), nd, dsts);
                 } else {
-                    matvec_rows_batch(wt, base_p, rs, k, 0, cnt,
-                                      use_f32 ? xf_ptrs_.data() : nullptr,
-                                      (!use_f32 && !use_q8k) ? q8_ptrs_.data() : nullptr,
-                                      use_q8k ? q8k_ptrs_.data() : nullptr,
-                                      nd, dsts);
+                    const uint8_t * base_p = output_w_->data + static_cast<size_t>(r0) * rs;
+                    if (use_pre32) {
+                        matvec_rows_pre32_batch(wt, base_p, rs, k, 0, cnt, pre32_ptrs_.data(), q8_ptrs_.data(), nd, dsts);
+                    } else {
+                        matvec_rows_batch(wt, base_p, rs, k, 0, cnt,
+                                          use_f32 ? xf_ptrs_.data() : nullptr,
+                                          (!use_f32 && !use_q8k) ? q8_ptrs_.data() : nullptr,
+                                          use_q8k ? q8k_ptrs_.data() : nullptr,
+                                          nd, dsts);
+                    }
                 }
                 auto & out = partials[ti];
                 for (int i = 0; i < nd; ++i) {
@@ -1417,6 +1599,95 @@ private:
                 std::memcpy(&f, &u, 4);
                 dst[d] = f;
             }
+        }
+    }
+
+    float score_candidate(const int32_t * tokens, int j, const float * vp) const {
+        if (j + 1 < kTopK && tokens[j + 1] >= 0 && tokens[j + 1] < vocab_) {
+            const size_t row_bytes = sel_cb_q4_ ? (rank_ / 32) * sizeof(BlockQ4_0)
+                                               : rank_ * sizeof(uint16_t);
+            prefetch_l1(succ_cb_ + static_cast<size_t>(tokens[j + 1]) * row_bytes);
+        }
+        return dot_cb_row(succ_cb_, tokens[j], vp);
+    }
+
+    // Fused codebook dequant + dot(cb[tok_id], vp) with zero intermediate succ_row store/reload
+    inline float dot_cb_row(const uint8_t * cb, int32_t tok_id, const float * __restrict vp) const {
+        if (tok_id < 0 || tok_id >= vocab_) return 0.0f;
+        if (sel_cb_q4_) {
+            const int nb = rank_ / 32;
+            const BlockQ4_0 * blks = reinterpret_cast<const BlockQ4_0 *>(
+                cb + static_cast<size_t>(tok_id) * static_cast<size_t>(nb) * sizeof(BlockQ4_0));
+#if defined(__aarch64__)
+            const uint8x16_t m0f = vdupq_n_u8(0x0F);
+            const int8x16_t v8 = vdupq_n_s8(8);
+            float total = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const float d = fp16_to_fp32(blks[b].d);
+                const float * vpb = vp + b * 32;
+                const uint8x16_t q = vld1q_u8(blks[b].qs);
+                const int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m0f)), v8);
+                const int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), v8);
+                const int16x8_t lo0 = vmovl_s8(vget_low_s8(lo));
+                const int16x8_t lo1 = vmovl_s8(vget_high_s8(lo));
+                const int16x8_t hi0 = vmovl_s8(vget_low_s8(hi));
+                const int16x8_t hi1 = vmovl_s8(vget_high_s8(hi));
+                float32x4_t a0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),  vld1q_f32(vpb +  0));
+                float32x4_t a1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))), vld1q_f32(vpb +  4));
+                float32x4_t a2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),  vld1q_f32(vpb +  8));
+                float32x4_t a3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))), vld1q_f32(vpb + 12));
+                a0 = vfmaq_f32(a0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),  vld1q_f32(vpb + 16));
+                a1 = vfmaq_f32(a1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))), vld1q_f32(vpb + 20));
+                a2 = vfmaq_f32(a2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),  vld1q_f32(vpb + 24));
+                a3 = vfmaq_f32(a3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))), vld1q_f32(vpb + 28));
+                total += vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))) * d;
+            }
+            return total;
+#else
+            float total = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const float d = fp16_to_fp32(blks[b].d);
+                const float * vpb = vp + b * 32;
+                float bsum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t byte = blks[b].qs[j];
+                    bsum += static_cast<float>((byte & 0xF) - 8) * vpb[j];
+                    bsum += static_cast<float>((byte >> 4)  - 8) * vpb[j + 16];
+                }
+                total += bsum * d;
+            }
+            return total;
+#endif
+        } else {
+            const uint16_t * row = reinterpret_cast<const uint16_t *>(cb) + static_cast<size_t>(tok_id) * rank_;
+#if defined(__aarch64__)
+            float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+            int d = 0;
+            for (; d + 7 < rank_; d += 8) {
+                const uint16x8_t raw = vld1q_u16(row + d);
+                const float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+                const float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+                a0 = vfmaq_f32(a0, f0, vld1q_f32(vp + d));
+                a1 = vfmaq_f32(a1, f1, vld1q_f32(vp + d + 4));
+            }
+            float total = vaddvq_f32(vaddq_f32(a0, a1));
+            for (; d < rank_; ++d) {
+                uint32_t u = static_cast<uint32_t>(row[d]) << 16;
+                float f;
+                std::memcpy(&f, &u, 4);
+                total += f * vp[d];
+            }
+            return total;
+#else
+            float total = 0.0f;
+            for (int d = 0; d < rank_; ++d) {
+                uint32_t u = static_cast<uint32_t>(row[d]) << 16;
+                float f;
+                std::memcpy(&f, &u, 4);
+                total += f * vp[d];
+            }
+            return total;
+#endif
         }
     }
 };
