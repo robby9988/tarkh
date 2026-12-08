@@ -7,6 +7,7 @@
 #include "qwen4_dflash2.hpp"
 #include "qwen4_eagle3.hpp"
 #include "qwen4_mtp.hpp"
+#include "qwen4_phase_sampler.hpp"
 #include "qwen4exp.hpp"
 #include "speculate.hpp"
 #include <type_traits>
@@ -22,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -257,14 +259,15 @@ public:
                      int tree_max_nodes = 12,
                      float tree_branch_thresh = 0.14f,
                      Qwen4Eagle3Drafter * q4_e3 = nullptr,
-                     MiniCpm5DsparkDrafter * cpm_dspark = nullptr)
+                     MiniCpm5DsparkDrafter * cpm_dspark = nullptr,
+                     PhaseSamplerConfig phase_config = {.enabled = false})
         : engine_(engine), tok_(tok), alias_(std::move(alias)),
           max_ctx_(max_ctx), api_key_(std::move(api_key)),
           slot_save_path_(std::move(slot_save_path)),
           eagle_(eagle), pool_(pool), spec_k_(spec_k), spec_min_p_(spec_min_p),
           q4_mtp_(q4_mtp), q4_df2_(q4_df2), q4_e3_(q4_e3), cpm_dspark_(cpm_dspark), draft_conf_(draft_conf),
           spec_tree_(spec_tree), tree_max_nodes_(tree_max_nodes), tree_branch_thresh_(tree_branch_thresh),
-          lookup_max_t_(lookup_max_t),
+          lookup_max_t_(lookup_max_t), phase_config_(phase_config),
           rng_(std::random_device{}()) {}
 
     void stop() {
@@ -355,9 +358,11 @@ private:
     int tree_max_nodes_ = 12;
     float tree_branch_thresh_ = 0.14f;
     int lookup_max_t_ = 32;
+    PhaseSamplerConfig phase_config_;
     SuffixDrafterV5 suffix_;
     std::mt19937_64 rng_;
     std::vector<int32_t> cached_ids_;
+    bool cached_moe_matches_ = true;
     std::atomic<bool> stop_flag_{false};
     std::atomic<int> listen_fd_{-1};
     std::atomic<int> bound_port_{0};
@@ -704,7 +709,7 @@ private:
         }
 
         size_t cache_n = 0;
-        if (cache_prompt &&
+        if (cache_prompt && cached_moe_matches_ &&
             !cached_ids_.empty() &&
             engine_.pos() == static_cast<int>(cached_ids_.size()) &&
             prompt_ids.size() > cached_ids_.size() &&
@@ -713,6 +718,7 @@ private:
         } else {
             engine_.reset_state();
             cached_ids_.clear();
+            cached_moe_matches_ = true;
             suffix_.reset();
             if (eagle_) eagle_->reset();
         }
@@ -760,6 +766,7 @@ private:
         if (!cache_prompt) {
             engine_.reset_state();
             cached_ids_.clear();
+            cached_moe_matches_ = true;
             suffix_.reset();
             if (eagle_) eagle_->reset();
         }
@@ -827,7 +834,7 @@ private:
 
         // Strict prefix KV reuse check (preserves exact shortconv state!)
         size_t cache_n = 0;
-        if (!cached_ids_.empty() &&
+        if (cached_moe_matches_ && !cached_ids_.empty() &&
             engine_.pos() == static_cast<int>(cached_ids_.size()) &&
             prompt_ids.size() > cached_ids_.size() &&
             std::equal(cached_ids_.begin(), cached_ids_.end(), prompt_ids.begin())) {
@@ -835,6 +842,7 @@ private:
         } else {
             engine_.reset_state();
             cached_ids_.clear();
+            cached_moe_matches_ = true;
             suffix_.reset();
             if (eagle_) eagle_->reset();
         }
@@ -913,6 +921,32 @@ private:
 
         bool in_thinking = (!prefilled_text && id_q_think >= 0 && id_im_end >= 0 && id_model < 0);
         bool in_text = prefilled_text;
+        std::optional<Qwen4PhaseSampler> phase_sampler;
+        if constexpr (std::is_same_v<EngineT, Qwen4ExpEngine>) {
+            if (phase_config_.enabled && temperature > 1e-5f) {
+                auto cfg = phase_config_;
+                bind_qwen4_phase_tokens(cfg, tok_);
+                cfg.top_p = top_p;
+                cfg.seed = rng_();
+                const GenPhase initial_phase = in_thinking ? GenPhase::IN_THINK
+                                               : (in_text ? GenPhase::ANSWER : GenPhase::PRE_THINK);
+                phase_sampler.emplace(engine_, cfg, initial_phase);
+            }
+        }
+        std::vector<float> biased_logits;
+        auto sample_target = [&](const std::vector<float> & logits) {
+            if (!phase_sampler) return sample_from(logits, temperature, top_p, logit_bias);
+            if (logit_bias.empty()) return phase_sampler->sample(logits);
+            biased_logits = logits;
+            for (const auto & [id, bias] : logit_bias) {
+                if (id >= 0 && static_cast<size_t>(id) < biased_logits.size()) biased_logits[id] += bias;
+            }
+            return phase_sampler->sample(biased_logits);
+        };
+        auto apply_phase_routing = [&] {
+            // A slot or prefill under the base threshold cannot reuse mixed-routing KV.
+            if (phase_sampler && phase_sampler->apply_moe_threshold()) cached_moe_matches_ = false;
+        };
         std::string full_content, full_reasoning;
         std::string pending_utf8;
 
@@ -920,7 +954,7 @@ private:
         int spec_drafted = 0;
         int spec_accepted = 0;
         auto tg0 = Clock::now();
-        int32_t next_id = sample_token(temperature, top_p, logit_bias);
+        int32_t next_id = sample_target(engine_.logits());
         std::vector<float> cur_hidden = engine_.last_hidden();
         std::vector<float> cur_res_hc;
         if constexpr (std::is_same_v<EngineT, Qwen4ExpEngine>) {
@@ -981,6 +1015,7 @@ private:
                 if (!client_ok) return;
                 if (stop_now && next_id != id_end_samp && engine_.pos() < max_ctx_ - 2) {
                     const int s_pos = engine_.pos();
+                    apply_phase_routing();
                     engine_.step(next_id, false);
                     if constexpr (std::is_same_v<EngineT, Qwen4ExpEngine>) {
                         if (q4_df2_ && q4_df2_->loaded()) q4_df2_->update_context(engine_.last_tap().data(), 1, s_pos);
@@ -1010,32 +1045,41 @@ private:
                 bool used_tree = false;
                 SpecTree tree {};
 
-                if (spec_k_ > 0 && max_rem > 0) {
+                int eff_spec_k = phase_sampler ? phase_sampler->limit_spec_k(spec_k_) : spec_k_;
+                if (eff_spec_k > 0 && max_rem > 0) {
                     if (lookup_max_t_ > 0) {
-                        const int max_lookup = std::min({63, lookup_max_t_, max_rem});
+                        const int lookup_cap = phase_sampler ? std::min(lookup_max_t_, eff_spec_k) : lookup_max_t_;
+                        const int max_lookup = std::min({63, lookup_cap, max_rem});
                         int mlen = 0;
                         const int min_suf = (has_e3 || has_df2 || has_mtp) ? 3 : 4;
-                        const int s_n = suffix_.propose(cached_ids_, next_id, max_lookup, verify + 1, &mlen, min_suf);
+                        int s_n = suffix_.propose(cached_ids_, next_id, max_lookup, verify + 1, &mlen, min_suf);
+                        if (phase_sampler) {
+                            phase_sampler->observe_suffix_match(mlen);
+                            eff_spec_k = phase_sampler->limit_spec_k(spec_k_);
+                            s_n = std::min({s_n, max_lookup, eff_spec_k});
+                        }
                         if (s_n > 0 && (!(has_e3 || has_df2 || has_mtp) || (mlen >= 4 && s_n >= 4))) {
                             n_draft = s_n;
                             used_suffix = true;
                         }
                     }
-                    if (n_draft == 0 && has_e3 && max_rem >= 1 && (base_pos + tree_max_nodes_ < max_ctx_ - 2)) {
-                        const int max_d = std::min({spec_k_, max_rem, 5});
+                    if (n_draft == 0 && eff_spec_k > 0 && has_e3 && max_rem >= 1 &&
+                        (base_pos + tree_max_nodes_ < max_ctx_ - 2)) {
+                        const int max_d = std::min({eff_spec_k, max_rem, 5});
                         const int max_n = std::min({tree_max_nodes_, max_ctx_ - 3 - base_pos, SpecTree::kMaxNodes});
                         n_draft = q4_e3_->draft_tree(next_id, max_d, tree, max_n, tree_branch_thresh_, 0.10f);
                         used_tree = (n_draft > 0);
-                    } else if (n_draft == 0 && has_df2 && spec_tree_ && max_rem >= 2 && (base_pos + tree_max_nodes_ < max_ctx_ - 2)) {
-                        const int max_d = std::min({q4_df2_->max_drafts(), spec_k_, max_rem});
+                    } else if (n_draft == 0 && eff_spec_k > 0 && has_df2 && spec_tree_ && max_rem >= 2 &&
+                               (base_pos + tree_max_nodes_ < max_ctx_ - 2)) {
+                        const int max_d = std::min({q4_df2_->max_drafts(), eff_spec_k, max_rem});
                         const int max_n = std::min({tree_max_nodes_, max_ctx_ - 3 - base_pos, SpecTree::kMaxNodes});
                         n_draft = q4_df2_->draft_tree(next_id, base_pos, max_d, tree, draft_conf_, tree_branch_thresh_, max_n);
                         used_tree = (n_draft > 0);
-                    } else if (n_draft == 0 && has_df2) {
-                        const int max_d = std::min({q4_df2_->max_drafts(), spec_k_, max_rem});
+                    } else if (n_draft == 0 && eff_spec_k > 0 && has_df2) {
+                        const int max_d = std::min({q4_df2_->max_drafts(), eff_spec_k, max_rem});
                         n_draft = q4_df2_->draft(next_id, base_pos, max_d, verify + 1, nullptr, draft_conf_);
-                    } else if (n_draft == 0 && has_mtp && base_pos > 0) {
-                        const int max_d = std::min({64, spec_k_, max_rem});
+                    } else if (n_draft == 0 && eff_spec_k > 0 && has_mtp && base_pos > 0) {
+                        const int max_d = std::min({64, eff_spec_k, max_rem});
                         const float * h_in = cur_res_hc.data();
                         int32_t tok_in = next_id;
                         for (int k = 0; k < max_d; ++k) {
@@ -1050,6 +1094,7 @@ private:
                     }
                 }
 
+                apply_phase_routing();
                 if (n_draft <= 0) {
                     if (has_mtp && base_pos > 0) {
                         q4_mtp_->truncate_kv(base_pos - 1);
@@ -1060,7 +1105,7 @@ private:
                     if (has_e3)  q4_e3_->commit_accepted(engine_.last_tap().data(), &next_id, 1);
                     cached_ids_.push_back(next_id);
                     cur_res_hc = engine_.last_res_hc();
-                    next_id = sample_token(temperature, top_p, logit_bias);
+                    next_id = sample_target(engine_.logits());
                     continue;
                 }
 
@@ -1078,7 +1123,7 @@ private:
                     int32_t bonus = -1;
                     bool ended = false;
                     while (true) {
-                        const int32_t target_tok = sample_from(engine_.batch_logits()[cur], temperature, top_p, logit_bias);
+                        const int32_t target_tok = sample_target(engine_.batch_logits()[cur]);
                         int matched_child = -1;
                         for (int ch = cur + 1; ch < B; ++ch) {
                             if (tree.parents[ch] == cur && tree.tokens[ch] == target_tok) {
@@ -1086,7 +1131,7 @@ private:
                                 break;
                             }
                         }
-                        if (matched_child >= 0) {
+                        if (matched_child >= 0 && (!phase_sampler || phase_sampler->can_accept_draft())) {
                             acc_nodes[n_acc_path++] = matched_child;
                             ++spec_accepted;
                             bool d_stop = false;
@@ -1166,8 +1211,8 @@ private:
                 int32_t bonus = -1;
                 bool ended = false;
                 for (int j = 0; j < n_draft; ++j) {
-                    int32_t target_tok = sample_from(engine_.batch_logits()[j], temperature, top_p, logit_bias);
-                    if (target_tok == verify[1 + j]) {
+                    int32_t target_tok = sample_target(engine_.batch_logits()[j]);
+                    if (target_tok == verify[1 + j] && (!phase_sampler || phase_sampler->can_accept_draft())) {
                         ++n_acc;
                         ++spec_accepted;
                         bool d_stop = false;
@@ -1211,7 +1256,7 @@ private:
                     }
                 }
                 cur_res_hc = engine_.batch_res_hc()[n_acc];
-                next_id = (bonus >= 0) ? bonus : sample_from(engine_.batch_logits()[n_draft], temperature, top_p, logit_bias);
+                next_id = (bonus >= 0) ? bonus : sample_target(engine_.batch_logits()[n_draft]);
                 continue;
             } else if constexpr (std::is_same_v<EngineT, MiniCpm5Engine>) {
                 // MiniCPM5 Lossless Speculative Path: Suffix-First -> EAGLE-3 Tree (64 MiB!) -> Native DSpark!
@@ -1585,13 +1630,14 @@ private:
             if (target.find("action=erase") != std::string::npos) {
                 engine_.reset_state();
                 cached_ids_.clear();
+                cached_moe_matches_ = true;
                 suffix_.reset();
                 send_json(fd, 200, R"({"n_erased":1})");
             } else if (target.find("action=save") != std::string::npos) {
                 Json req;
                 JsonParser p(body);
                 std::string fname = (p.parse(req) && req.get("filename")) ? req.get("filename")->as_str() : "";
-                if (slot_save_path_.empty() || !is_safe_filename(fname)) {
+                if (!cached_moe_matches_ || slot_save_path_.empty() || !is_safe_filename(fname)) {
                     send_json(fd, 200, R"({"n_saved":0})");
                 } else {
                     const std::string full = slot_save_path_ + "/" + fname;
@@ -1609,7 +1655,10 @@ private:
                 } else {
                     const std::string full = slot_save_path_ + "/" + fname;
                     const bool ok = engine_.restore_slot(full, cached_ids_);
-                    if (ok) suffix_.reset();
+                    if (ok) {
+                        cached_moe_matches_ = true;
+                        suffix_.reset();
+                    }
                     std::ostringstream oss;
                     oss << "{\"n_restored\":" << (ok ? engine_.pos() : 0) << "}";
                     send_json(fd, 200, oss.str());

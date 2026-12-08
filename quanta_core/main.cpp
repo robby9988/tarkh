@@ -9,6 +9,7 @@
 #include "qwen4_dflash2.hpp"
 #include "qwen4_eagle3.hpp"
 #include "qwen4_mtp.hpp"
+#include "qwen4_phase_sampler.hpp"
 #include "qwen4exp.hpp"
 
 #include <chrono>
@@ -117,6 +118,7 @@ int main(int argc, char ** argv) {
     int repeats = 2;
     int spec_k = 4;
     bool spec_k_set = false;
+    qc::PhaseSamplerConfig phase_config{.enabled = false};
     float spec_min_p = 0.50f;
     float draft_conf = 0.35f;
 #if defined(__ANDROID__)
@@ -144,12 +146,14 @@ int main(int argc, char ** argv) {
     std::vector<int> ctx_probes;
     bool prefault = true;
     bool server_mode = false;
+    bool help = false;
     qc::EngineOptions opts;
     std::vector<int32_t> prompt_ids;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--model" || a == "-m") && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--help" || a == "-h") help = true;
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) { port = std::atoi(argv[++i]); server_mode = true; }
         else if (a == "--alias" && i + 1 < argc) alias = argv[++i];
@@ -219,6 +223,10 @@ int main(int argc, char ** argv) {
         else if (a == "--spec-k" && i + 1 < argc) { spec_k = std::atoi(argv[++i]); spec_k_set = true; }
         else if (a == "--spec-min-p" && i + 1 < argc) spec_min_p = std::atof(argv[++i]);
         else if (a == "--no-spec") { spec_k = 0; spec_k_set = true; }
+        else if (a == "--phase-sampler") phase_config.enabled = true;
+        else if (a == "--think-budget" && i + 1 < argc) {
+            phase_config.think_budget_tokens = std::max(0, std::atoi(argv[++i]));
+        }
         else if (a == "--test-batch-parity") test_batch_parity = true;
         else if (a == "--repack-q4-inplace") repack_q4_inplace = true;
         else if (a == "--unpack-q4-inplace") unpack_q4_inplace = true;
@@ -254,6 +262,19 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (help || (model_path.empty() && !run_calibrate && !bench_adreno)) {
+        std::fprintf(stderr, "Usage: quanta_core --model <path.gguf> [--port P | --decode N] [--threads N] [--ctx N]\n");
+        std::fprintf(stderr,
+                     "  Qwen4: --df2-vocab N --spec-suffix-bypass-len N --ple-cache-mb MiB --router-fp16\n"
+                     "         --slot-save-path PATH (CLI file or HTTP slots directory)\n"
+                     "         --streaming-prefetch | --no-streaming-prefetch\n"
+                     "         --phase-sampler (opt-in for CLI decode and non-greedy HTTP chat)\n"
+                     "         --think-budget N (thinking tokens, default %d, 0 = unlimited)\n"
+                     "  Linux: --cpu-mask HEX|LIST --cpu-cluster perf-only|all --madv-hugepage\n",
+                     qc::PhaseSamplerConfig{}.think_budget_tokens);
+        return help ? 0 : 1;
+    }
+
     if (run_calibrate) {
         qc::run_device_calibration(calibrate_json);
         return 0;
@@ -266,16 +287,6 @@ int main(int argc, char ** argv) {
         qc::AdrenoCL cl;
         if (cl.init()) cl.run_benchmark(pool);
         return 0;
-    }
-
-    if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: quanta_core --model <path.gguf> [--port P | --decode N] [--threads N] [--ctx N]\n");
-        std::fprintf(stderr,
-                     "  Qwen4: --df2-vocab N --spec-suffix-bypass-len N --ple-cache-mb MiB --router-fp16\n"
-                     "         --slot-save-path PATH (CLI file or HTTP slots directory)\n"
-                     "         --streaming-prefetch | --no-streaming-prefetch\n"
-                     "  Linux: --cpu-mask HEX|LIST --cpu-cluster perf-only|all --madv-hugepage\n");
-        return 1;
     }
 
     if (repack_q4_inplace || unpack_q4_inplace) {
@@ -1117,18 +1128,21 @@ int main(int argc, char ** argv) {
                                                             lookup_limit,
                                                             srv_df2.loaded() ? &srv_df2 : nullptr,
                                                             draft_conf, spec_tree, tree_max_nodes, tree_branch_thresh,
-                                                            srv_e3.loaded() ? &srv_e3 : nullptr);
+                                                            srv_e3.loaded() ? &srv_e3 : nullptr, nullptr, phase_config);
             return server.run(host, port);
         }
-        if (codec_sliced) {
+        if (codec_sliced || phase_config.enabled) {
             qc::BpeTokenizer cli_tok;
             cli_tok.load(gguf);
-            q4.init_script_codec(cli_tok, opts.codec_spec);
-            const auto & ls = q4.latin_stats();
-            std::printf("quanta_core [qwen4exp] --codec %s active: %d/%d tok (%.1f%%), cold groups %d/%d (%.1f%%), evicted %.1f MiB unused script pages\n",
-                        opts.codec_spec.c_str(), ls.kept_tokens, ls.total_tokens, 100.0 * ls.kept_tokens / std::max(1, ls.total_tokens),
-                        ls.kept_cold_groups, ls.total_cold_groups, 100.0 * ls.kept_cold_groups / std::max(1, ls.total_cold_groups),
-                        ls.evicted_bytes / 1048576.0);
+            if (phase_config.enabled) qc::bind_qwen4_phase_tokens(phase_config, cli_tok);
+            if (codec_sliced) {
+                q4.init_script_codec(cli_tok, opts.codec_spec);
+                const auto & ls = q4.latin_stats();
+                std::printf("quanta_core [qwen4exp] --codec %s active: %d/%d tok (%.1f%%), cold groups %d/%d (%.1f%%), evicted %.1f MiB unused script pages\n",
+                            opts.codec_spec.c_str(), ls.kept_tokens, ls.total_tokens, 100.0 * ls.kept_tokens / std::max(1, ls.total_tokens),
+                            ls.kept_cold_groups, ls.total_cold_groups, 100.0 * ls.kept_cold_groups / std::max(1, ls.total_cold_groups),
+                            ls.evicted_bytes / 1048576.0);
+            }
         }
         auto t1 = Clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
@@ -1136,6 +1150,13 @@ int main(int argc, char ** argv) {
         if (prompt_ids.size() > static_cast<size_t>(opts.max_ctx)) {
             std::fprintf(stderr, "Prompt exceeds loaded context size\n");
             return 1;
+        }
+        qc::GenPhase initial_phase = qc::GenPhase::PRE_THINK;
+        if (phase_config.enabled) {
+            for (int32_t id : prompt_ids) {
+                if (id == phase_config.think_start_id) initial_phase = qc::GenPhase::IN_THINK;
+                else if (id == phase_config.think_end_id) initial_phase = qc::GenPhase::ANSWER;
+            }
         }
         if (dflash2_path.empty() && draft_model_path.size() >= 5 &&
             draft_model_path.substr(draft_model_path.size() - 5) == ".pack") {
@@ -1215,7 +1236,8 @@ int main(int argc, char ** argv) {
             auto tp1 = Clock::now();
             long flt1 = read_majflt();
             double pp_s = std::chrono::duration<double>(tp1 - tp0).count();
-            int32_t next_id = q4.argmax_logit();
+            qc::Qwen4PhaseSampler sampler(q4, phase_config, initial_phase);
+            int32_t next_id = sampler.sample(q4.logits());
             std::vector<int32_t> gen_ids;
             gen_ids.push_back(next_id);
             q4.reset_profile();
@@ -1244,11 +1266,19 @@ int main(int argc, char ** argv) {
                     bool used_tree = false;
                     qc::SpecTree tree {};
 
-                    if (opts.lookup_max_t > 0 && rem > 1 && (!df2.loaded() || spec_suffix_bypass_len > 0)) {
-                        const int max_lookup = std::min({63, opts.lookup_max_t, rem - 1});
+                    int eff_spec_k = sampler.limit_spec_k(spec_k);
+                    if (eff_spec_k > 0 && opts.lookup_max_t > 0 && rem > 1 &&
+                        (!df2.loaded() || spec_suffix_bypass_len > 0)) {
+                        const int lookup_cap = phase_config.enabled ? std::min(opts.lookup_max_t, eff_spec_k) : opts.lookup_max_t;
+                        const int max_lookup = std::min({63, lookup_cap, rem - 1});
                         int mlen = 0;
                         const int min_mlen = df2.loaded() ? std::max(2, spec_suffix_bypass_len) : 3;
-                        const int s_n = suffix.propose(hist, next_id, max_lookup, cand + 1, &mlen, min_mlen);
+                        int s_n = suffix.propose(hist, next_id, max_lookup, cand + 1, &mlen, min_mlen);
+                        if (phase_config.enabled) {
+                            sampler.observe_suffix_match(mlen);
+                            eff_spec_k = sampler.limit_spec_k(spec_k);
+                            s_n = std::min({s_n, max_lookup, eff_spec_k});
+                        }
                         const bool bypass = df2.loaded()
                             ? qc::Qwen4Dflash2Drafter::should_bypass_with_suffix(s_n, mlen, spec_suffix_bypass_len)
                             : (!(e3.loaded() || mtp.loaded()) || (mlen >= 4 && s_n >= 4));
@@ -1258,28 +1288,28 @@ int main(int argc, char ** argv) {
                             ++suffix_rds;
                         }
                     }
-                    if (n_draft == 0 && e3.loaded() && rem > 1) {
-                        const int k_try = std::min({spec_k, rem - 1, 5});
+                    if (n_draft == 0 && eff_spec_k > 0 && e3.loaded() && rem > 1) {
+                        const int k_try = std::min({eff_spec_k, rem - 1, 5});
                         const int max_n = std::min({tree_max_nodes, opts.max_ctx - 3 - base_pos, qc::SpecTree::kMaxNodes});
                         auto tdr0 = Clock::now();
                         n_draft = e3.draft_tree(next_id, k_try, tree, max_n, tree_branch_thresh, 0.10f);
                         df2_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - tdr0).count();
                         if (n_draft > 0) { used_tree = true; ++df2_rds; }
-                    } else if (n_draft == 0 && df2.loaded() && spec_tree && rem > 1) {
-                        const int k_try = std::min({df2.max_drafts(), spec_k, rem - 1});
+                    } else if (n_draft == 0 && eff_spec_k > 0 && df2.loaded() && spec_tree && rem > 1) {
+                        const int k_try = std::min({df2.max_drafts(), eff_spec_k, rem - 1});
                         const int max_n = std::min({tree_max_nodes, opts.max_ctx - 3 - base_pos, qc::SpecTree::kMaxNodes});
                         auto tdr0 = Clock::now();
                         n_draft = df2.draft_tree(next_id, base_pos, k_try, tree, draft_conf, tree_branch_thresh, max_n);
                         df2_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - tdr0).count();
                         if (n_draft > 0) { used_tree = true; ++df2_rds; }
-                    } else if (n_draft == 0 && df2.loaded() && rem > 1) {
-                        const int k_try = std::min({df2.max_drafts(), spec_k, rem - 1});
+                    } else if (n_draft == 0 && eff_spec_k > 0 && df2.loaded() && rem > 1) {
+                        const int k_try = std::min({df2.max_drafts(), eff_spec_k, rem - 1});
                         auto tdr0 = Clock::now();
                         n_draft = df2.draft(next_id, base_pos, k_try, cand + 1, nullptr, draft_conf);
                         df2_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - tdr0).count();
                         if (n_draft > 0) ++df2_rds;
-                    } else if (n_draft == 0 && mtp.loaded() && base_pos > 0) {
-                        const int k_try = std::min({64, spec_k, std::max(1, rem - 1)});
+                    } else if (n_draft == 0 && eff_spec_k > 0 && mtp.loaded() && base_pos > 0) {
+                        const int k_try = std::min({64, eff_spec_k, std::max(1, rem - 1)});
                         const float * h_in = cur_h.data();
                         int32_t tok_in = next_id;
                         for (int k = 0; k < k_try; ++k) {
@@ -1293,6 +1323,7 @@ int main(int argc, char ** argv) {
                         }
                     }
 
+                    sampler.apply_moe_threshold();
                     if (n_draft == 0) {
                         if (mtp.loaded() && base_pos > 0) {
                             mtp.truncate_kv(base_pos - 1);
@@ -1312,7 +1343,7 @@ int main(int argc, char ** argv) {
                         plain_steps += 1;
                         hist.push_back(next_id);
                         if (mtp.loaded()) cur_h = q4.last_res_hc();
-                        next_id = q4.argmax_logit();
+                        next_id = sampler.sample(q4.logits());
                         gen_ids.push_back(next_id);
                         continue;
                     }
@@ -1333,12 +1364,12 @@ int main(int argc, char ** argv) {
                         int cur = 0;
                         int32_t bonus = -1;
                         while (true) {
-                            const int32_t pred = q4.argmax_vec(q4.batch_logits()[cur]);
+                            const int32_t pred = sampler.sample(q4.batch_logits()[cur]);
                             int matched = -1;
                             for (int ch = cur + 1; ch < B; ++ch) {
                                 if (tree.parents[ch] == cur && tree.tokens[ch] == pred) { matched = ch; break; }
                             }
-                            if (matched >= 0) {
+                            if (matched >= 0 && sampler.can_accept_draft()) {
                                 acc_nodes[n_acc_path++] = matched;
                                 total_accepted += 1;
                                 hist.push_back(pred);
@@ -1370,7 +1401,7 @@ int main(int argc, char ** argv) {
                             df2_ctx_ms += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
                         }
                         q4.note_suffix_accept(0);
-                        next_id = (bonus >= 0) ? bonus : q4.argmax_vec(q4.batch_logits()[cur]);
+                        if (bonus >= 0) next_id = bonus;
                         continue;
                     }
 
@@ -1386,8 +1417,8 @@ int main(int argc, char ** argv) {
                     int n_acc = 0;
                     int32_t bonus = -1;
                     for (int j = 0; j < n_draft; ++j) {
-                        int32_t pred = q4.argmax_vec(q4.batch_logits()[j]);
-                        if (pred == cand[j + 1]) {
+                        int32_t pred = sampler.sample(q4.batch_logits()[j]);
+                        if (pred == cand[j + 1] && sampler.can_accept_draft()) {
                             n_acc += 1;
                             total_accepted += 1;
                             hist.push_back(pred);
@@ -1397,8 +1428,8 @@ int main(int argc, char ** argv) {
                             break;
                         }
                     }
-                    if (bonus < 0) {
-                        bonus = q4.argmax_vec(q4.batch_logits()[n_draft]);
+                    if (bonus < 0 && static_cast<int>(gen_ids.size()) < decode_steps) {
+                        bonus = sampler.sample(q4.batch_logits()[n_draft]);
                     }
                     if (static_cast<int>(gen_ids.size()) < decode_steps) gen_ids.push_back(bonus);
                     auto tc_v = Clock::now();
@@ -1431,8 +1462,9 @@ int main(int argc, char ** argv) {
                 }
             } else {
                 for (int s = 1; s < decode_steps; ++s) {
+                    sampler.apply_moe_threshold();
                     q4.step(next_id, true);
-                    next_id = q4.argmax_logit();
+                    next_id = sampler.sample(q4.logits());
                     gen_ids.push_back(next_id);
                 }
             }
